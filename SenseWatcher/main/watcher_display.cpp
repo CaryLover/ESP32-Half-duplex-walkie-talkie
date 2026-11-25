@@ -68,25 +68,45 @@ constexpr uint16_t Color565(uint8_t red, uint8_t green, uint8_t blue) {
 
 void PutBattery(uint16_t* pixels, int row, int percent, ChargeState charge) {
     constexpr auto kRed = Color565(255, 115, 105);
+    constexpr auto kOrange = Color565(255, 166, 70);
     constexpr auto kGreen = Color565(114, 228, 150);
-    const auto outline = charge == ChargeState::Charging ? kRed :
-                         charge == ChargeState::Full ? kGreen : Color565(158, 173, 192);
-    const auto fill = charge == ChargeState::Off
-        ? (percent <= 15 ? Color565(255, 141, 121) : Color565(114, 228, 191))
-        : outline;
+    constexpr auto kUnknown = Color565(158, 173, 192);
+    auto color = kUnknown;
+    if (charge == ChargeState::Charging) {
+        color = kRed;
+    } else if (charge == ChargeState::Full) {
+        color = kGreen;
+    } else if (percent >= 0) {
+        color = percent <= 10 ? kRed : percent <= 30 ? kOrange : kGreen;
+    }
     uint16_t* battery = pixels + kBatteryX;
     if (row < 2 || row >= kBatteryHeight - 2) {
-        std::fill_n(battery, kBatteryWidth, outline);
+        std::fill_n(battery, kBatteryWidth, color);
     } else {
-        std::fill_n(battery, 2, outline);
-        std::fill_n(battery + kBatteryWidth - 2, 2, outline);
-        if (percent >= 0 && row >= 4 && row < kBatteryHeight - 4) {
+        std::fill_n(battery, 2, color);
+        std::fill_n(battery + kBatteryWidth - 2, 2, color);
+        if (percent > 0 && row >= 4 && row < kBatteryHeight - 4) {
             constexpr int kFillWidth = kBatteryWidth - 8;
-            std::fill_n(battery + 4, std::max(1, kFillWidth * percent / 100), fill);
+            const int width = std::max(1, kFillWidth * std::min(percent, 100) / 100);
+            std::fill_n(battery + 4, width, color);
         }
     }
     if (row >= 5 && row < kBatteryHeight - 5) {
-        std::fill_n(battery + kBatteryWidth, 4, outline);
+        std::fill_n(battery + kBatteryWidth, 4, color);
+    }
+    constexpr uint8_t kBolt[] = {
+        0b00001100, 0b00011100, 0b00111000, 0b01110000, 0b11111110,
+        0b00111100, 0b00111000, 0b01110000, 0b01100000, 0b10000000,
+    };
+    constexpr int kBoltTop = 3;
+    if (charge == ChargeState::Charging && row >= kBoltTop && row < kBoltTop + 10) {
+        auto* bolt = battery + (kBatteryWidth - 8) / 2;
+        const uint8_t bits = kBolt[row - kBoltTop];
+        for (int x = 0; x < 8; ++x) {
+            if (bits & (0x80 >> x)) {
+                bolt[x] = Color565(255, 255, 255);
+            }
+        }
     }
 }
 

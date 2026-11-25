@@ -78,7 +78,7 @@ struct ReceivedAudio {
 };
 
 enum class ButtonAction {
-    Idle, PendingTalk, Talking, ReleasedTalk, PowerHold, DoubleTapOrPower, PowerArmed, MenuClick,
+    Idle, PendingTalk, Talking, ReleasedTalk, PowerHold, DoubleTapOrPower, PowerRequested, MenuClick,
 };
 
 WatcherAudio audio;
@@ -870,17 +870,7 @@ void PollButton(void*) {
                 last_activity = now;
                 if (!candidate) {
                     const auto held = candidate_since - press_started;
-                    if (action == ButtonAction::PowerArmed ||
-                        ((action == ButtonAction::PowerHold || action == ButtonAction::DoubleTapOrPower) &&
-                         held >= kPowerOffHold)) {
-                        ESP_LOGI(kTag, "Battery power-off requested");
-                        const auto result = audio.PowerOff();
-                        if (result == ESP_ERR_INVALID_STATE) {
-                            ESP_LOGI(kTag, "Disconnect USB power before shutting down");
-                        } else if (result != ESP_OK) {
-                            ESP_LOGW(kTag, "Power-off failed: %s", esp_err_to_name(result));
-                        }
-                    } else if (action == ButtonAction::DoubleTapOrPower && held < kTalkHold) {
+                    if (action == ButtonAction::DoubleTapOrPower && held < kTalkHold) {
                         menu.phase = SettingsPhase::Select;
                         menu.item = SettingsItem::Speaker;
                     } else if (action == ButtonAction::MenuClick && held < kTalkHold) {
@@ -915,8 +905,16 @@ void PollButton(void*) {
         }
         if (button_held && (action == ButtonAction::PowerHold || action == ButtonAction::DoubleTapOrPower) &&
             now - press_started >= kPowerOffHold) {
-            action = ButtonAction::PowerArmed;
-            ESP_LOGI(kTag, "Power gesture armed: release to shut down");
+            action = ButtonAction::PowerRequested;
+            ESP_LOGI(kTag, "Battery power-off requested");
+            const auto result = audio.PowerOff();
+            if (result == ESP_OK) {
+                screen_awake.store(false);
+            } else if (result == ESP_ERR_INVALID_STATE) {
+                ESP_LOGI(kTag, "Disconnect USB power before shutting down");
+            } else {
+                ESP_LOGW(kTag, "Power-off failed: %s", esp_err_to_name(result));
+            }
         }
         if (button_held || (!menu.Open() && screen_awake.load() && IsReceiving(now))) {
             last_activity = now;

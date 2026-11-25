@@ -33,6 +33,8 @@ constexpr uint8_t kUsbPowerMask = 1 << 2;
 constexpr adc_channel_t kBatteryChannel = ADC_CHANNEL_2;
 constexpr adc_atten_t kBatteryAttenuation = ADC_ATTEN_DB_2_5;
 constexpr int kI2cTimeoutMs = 20;
+constexpr uint8_t kChargeRed = 0x60 / 2;
+constexpr uint8_t kChargeGreen = 0x50 / 2;
 
 constexpr ChargeState ChargeFromInputs(uint8_t input) {
     if ((input & kUsbPowerMask) != 0) {
@@ -119,8 +121,8 @@ esp_err_t WatcherAudio::SetChargeIndicator(ChargeState charge) {
         return ESP_OK;
     }
     static constexpr auto off = ChargeIndicatorSymbols(0x000000);
-    static constexpr auto charging = ChargeIndicatorSymbols(0x006000);
-    static constexpr auto full = ChargeIndicatorSymbols(0x500000);
+    static constexpr auto charging = ChargeIndicatorSymbols(kChargeRed << 8);
+    static constexpr auto full = ChargeIndicatorSymbols(kChargeGreen << 16);
     const auto& symbols = charge == ChargeState::Charging ? charging :
                           charge == ChargeState::Full ? full : off;
     rmt_transmit_config_t config{};

@@ -1,0 +1,27 @@
+menu "FoloToy AI Passport walkie-talkie"
+
+    config WALKIE_AUTO_RF_CHANNEL
+        bool "Find another walkie-talkie's radio channel at startup"
+        default n
+        help
+            Transmit from the other radio on the same walkie channel for
+            about 10 seconds. This device scans RF channels 1 through 13
+            and stays on the one with the most valid voice packets.
+
+    config WALKIE_RF_CHANNEL
+        int "Wi-Fi radio channel"
+        range 1 13
+        default 1
+        help
+            With automatic discovery enabled, scan this channel first.
+            With fixed-channel operation, use the same RF channel on both
+            devices. ESP-NOW works without joining a Wi-Fi access point.
+
+    config WALKIE_LOGICAL_CHANNEL
+        int "Walkie-talkie channel"
+        range 1 6
+        default 1
+        help
+            Set the same CH number on both devices.
+
+endmenu

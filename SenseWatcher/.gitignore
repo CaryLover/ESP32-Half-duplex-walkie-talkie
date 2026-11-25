@@ -1,4 +1,5 @@
 build/
+build-battery/
 managed_components/
 __pycache__/
 sdkconfig.old

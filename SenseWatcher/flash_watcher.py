@@ -1,4 +1,4 @@
-"""Flash an ESP-IDF Watcher application to the existing boot slot on COM14."""
+"""Back up and flash an ESP-IDF Watcher application in its existing OTA slot."""
 
 import argparse
 import binascii
@@ -17,7 +17,7 @@ import serial
 
 PORT = "COM14"
 SECTOR_SIZE = 4096
-IMAGE_SHA256 = "0f6351badf3465cff2a3abd132060c9ad1038e28b3820f3c9fe4e2af71f4d325"
+IMAGE_SHA256 = "5826ae63167fd85c356c990b8cc30e0809b6437c7172cc937282ccd5fb36ba40"
 ERASED = 0xFFFFFFFF
 EXPECTED_PARTITIONS = {
     "nvsfactory": (1, 2, 0x9000, 200 * 1024),
@@ -27,11 +27,12 @@ EXPECTED_PARTITIONS = {
 }
 
 
-def esptool(command, *args, rom=False, baud=460800, capture=False):
+def esptool(command, *args, port=None, rom=False, baud=460800, capture=False):
     options = [
         sys.executable, "-m", "esptool", "--chip", "esp32s3",
-        "--port", PORT, "--baud", str(baud), "--connect-attempts", "2",
     ]
+    if port:
+        options.extend(["--port", port, "--baud", str(baud), "--connect-attempts", "2"])
     if rom:
         options.append("--no-stub")
     result = subprocess.run(
@@ -86,12 +87,12 @@ def boot_slot(data):
     return f"ota_{(sequence - 1) % 2}"
 
 
-def check_startup():
+def check_startup(port):
     deadline = time.monotonic() + 12
     with serial.Serial(port=None, baudrate=115200, timeout=0.5) as uart:
         uart.dtr = False
         uart.rts = False
-        uart.port = PORT
+        uart.port = port
         uart.open()
         while time.monotonic() < deadline:
             line = uart.readline().decode("utf-8", errors="replace").strip()
@@ -103,19 +104,15 @@ def check_startup():
 
 
 def check_application_image(image):
-    result = subprocess.run(
-        [sys.executable, "-m", "esptool", "--chip", "esp32s3",
-         "image_info", "--version", "2", str(image)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env={**os.environ, "PYTHONUTF8": "1"},
-    )
+    report = esptool("image_info", "--version", "2", image, capture=True)
     image_details = (
         r"^Chip ID: 9 \(ESP32-S3\)$",
+        r"^Flash size: 32MB$",
         r"^Project name: watcher_walkie$",
         r"^Checksum: \S+ \(valid\)$",
         r"^Validation hash: [0-9a-f]{64} \(valid\)$",
     )
-    if result.returncode or any(not re.search(field, result.stdout, re.M) for field in image_details):
+    if any(not re.search(field, report, re.M) for field in image_details):
         raise RuntimeError("Expected a verified ESP32-S3 watcher_walkie application image")
 
 
@@ -142,7 +139,7 @@ def rebuild_application(stage):
     return build_project / "build" / "watcher_walkie.bin"
 
 
-def main(build_image=None):
+def main(build_image=None, *, port=PORT):
     project = Path(__file__).resolve().parent
     image = build_image if build_image is not None else project / "watcher_walkie.bin"
     firmware = image.read_bytes()
@@ -151,25 +148,29 @@ def main(build_image=None):
     elif hashlib.sha256(firmware).hexdigest() != IMAGE_SHA256:
         raise RuntimeError("The application image differs from the verified build")
 
-    backup = max(project.glob("watcher-backup-*"), default=None)
-    if backup is None or (backup / "nvsfactory.bin").stat().st_size != 200 * 1024:
-        raise RuntimeError("The 200 KiB factory-data backup was not found")
-    table = (backup / "partitions.bin").read_bytes()
-    if len(table) != SECTOR_SIZE:
-        raise RuntimeError("The saved partition table is incomplete")
-    check_partition_table(table)
-
-    security = esptool("get_security_info", rom=True, baud=115200, capture=True)
+    security = esptool("get_security_info", port=port, rom=True, baud=115200, capture=True)
     if "Secure Boot: Disabled" not in security or "Flash Encryption: Disabled" not in security:
         raise RuntimeError("Secure Boot or flash encryption status is incompatible")
 
-    live_table = backup / "partitions-confirmed.bin"
-    esptool("read_flash", "--flash_size", "32MB", "0x8000", SECTOR_SIZE, live_table, rom=True)
-    if live_table.read_bytes() != table:
-        raise RuntimeError("The device partition table differs from the saved copy")
+    backup = project / time.strftime("watcher-backup-%Y%m%d-%H%M%S")
+    backup.mkdir()
+    live_table = backup / "partitions.bin"
+    esptool("read_flash", "--flash_size", "32MB", "0x8000", SECTOR_SIZE, live_table,
+            port=port, rom=True)
+    table = live_table.read_bytes()
+    if len(table) != SECTOR_SIZE:
+        raise RuntimeError("The device partition table is incomplete")
+    check_partition_table(table)
+
+    factory = backup / "nvsfactory.bin"
+    esptool("read_flash", "--flash_size", "32MB", "0x9000", 200 * 1024, factory,
+            port=port, rom=True)
+    if factory.stat().st_size != 200 * 1024:
+        raise RuntimeError("The 200 KiB factory-data backup is incomplete")
 
     ota_path = backup / "otadata.bin"
-    esptool("read_flash", "--flash_size", "32MB", "0x10d000", 2 * SECTOR_SIZE, ota_path, rom=True)
+    esptool("read_flash", "--flash_size", "32MB", "0x10d000", 2 * SECTOR_SIZE, ota_path,
+            port=port, rom=True)
     slot = boot_slot(ota_path.read_bytes())
     _, _, entry_offset, entry_size = EXPECTED_PARTITIONS[slot]
     sector_bytes = (len(firmware) + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
@@ -178,33 +179,35 @@ def main(build_image=None):
 
     checkpoint = backup / f"{slot}-before-{time.strftime('%Y%m%d-%H%M%S')}.bin"
     print(f"Selected {slot} at {entry_offset:#x}; reading {sector_bytes} bytes for recovery.")
-    esptool("read_flash", "--flash_size", "32MB", hex(entry_offset), sector_bytes, checkpoint, rom=True)
+    esptool("read_flash", "--flash_size", "32MB", hex(entry_offset), sector_bytes, checkpoint,
+            port=port, rom=True)
     original = checkpoint.read_bytes()
     if len(original) != sector_bytes or original[0] != 0xE9:
         raise RuntimeError("The selected slot did not yield a complete ESP application backup")
 
     if original[:len(firmware)] != firmware:
-        esptool("write_flash", "--flash_size", "keep", hex(entry_offset), image)
-        print(f"Verified application write at {entry_offset:#x}. Recovery file: {checkpoint.name}")
+        esptool("write_flash", "--flash_size", "keep", hex(entry_offset), image, port=port)
+        print(f"Verified application write at {entry_offset:#x}. Recovery file: {checkpoint}")
     else:
         print("The verified application is already present in the selected slot.")
 
-    if check_startup():
+    if check_startup(port):
         print("Watcher application is running.")
     else:
-        print("No Watcher application status line was seen on COM14 after reset.")
+        print(f"No Watcher application status line was seen on {port} after reset.")
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="backslashreplace")
     sys.stderr.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", default=PORT, help="Watcher programming serial port")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--image", type=Path, help="Application binary from a new ESP-IDF build")
     inputs.add_argument("--rebuild", type=Path, metavar="STAGE",
                         help="Build the current source in an existing ASCII-path copy, then flash")
     args = parser.parse_args()
     try:
-        main(rebuild_application(args.rebuild) if args.rebuild is not None else args.image)
+        main(rebuild_application(args.rebuild) if args.rebuild is not None else args.image, port=args.port)
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(str(error))
