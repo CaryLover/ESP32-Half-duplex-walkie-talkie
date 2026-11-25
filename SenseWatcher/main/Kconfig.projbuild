@@ -1,0 +1,28 @@
+menu "Watcher walkie-talkie"
+
+    config WALKIE_AUTO_RF_CHANNEL
+        bool "Find the AI Passport radio channel at startup"
+        default y
+        help
+            Hold OK on the AI Passport for about 10 seconds. The Watcher
+            samples channels 1 through 13 and keeps the one with the most
+            valid voice packets until it restarts.
+
+    config WALKIE_RF_CHANNEL
+        int "Wi-Fi radio channel"
+        range 1 13
+        default 1
+        help
+            With automatic discovery enabled, start listening on this channel.
+            For a fixed channel, disable automatic discovery and set this to
+            the current Wi-Fi radio channel on the AI Passport.
+            ESP-NOW does not require the Watcher to join an access point.
+
+    config WALKIE_LOGICAL_CHANNEL
+        int "AI Passport walkie channel"
+        range 1 6
+        default 1
+        help
+            Set the same CH number in the AI Passport walkie-talkie menu.
+
+endmenu

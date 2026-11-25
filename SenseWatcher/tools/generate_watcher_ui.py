@@ -1,0 +1,190 @@
+"""Render the Watcher LCD assets and the matching four-state PNG preview."""
+
+from itertools import groupby
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FONTS = Path(r"C:\Windows\Fonts")
+SIZE = 412
+SCALE = 2
+DIGIT_WIDTH, DIGIT_HEIGHT, DIGIT_Y = 17, 30, 296
+CHANNEL_X, RADIO_X = 135, 243
+BACKGROUND = "#0D1725"
+CARD = "#172538"
+TEXT = "#EDF4FA"
+MUTED = "#9EADC0"
+
+STATES = (
+    ("Searching", "搜寻信道", "按住 FoloToy 的 OK 键", "#F8C272"),
+    ("Idle", "待机", "按住滚轮说话", "#72E4BF"),
+    ("Sending", "发送中", "松开滚轮结束", "#FF8D79"),
+    ("Receiving", "接收中", "正在播放对方语音", "#80B9FF"),
+)
+
+
+def text(draw, xy, value, size, color, *, bold=False, mono=False):
+    face = "consolab.ttf" if mono else ("msyhbd.ttc" if bold else "msyh.ttc")
+    font = ImageFont.truetype(str(FONTS / face), size * SCALE)
+    x, y = (coordinate * SCALE for coordinate in xy)
+    box = draw.textbbox((0, 0), value, font=font)
+    draw.text((x - (box[0] + box[2]) / 2, y - (box[1] + box[3]) / 2),
+              value, font=font, fill=color)
+
+
+def render_state(state):
+    key, label, hint, color = state
+    image = Image.new("RGB", (SIZE * SCALE, SIZE * SCALE), "#060A10")
+    draw = ImageDraw.Draw(image)
+
+    def coords(*values):
+        return tuple(v * SCALE for v in values)
+
+    draw.ellipse(coords(3, 3, 408, 408), fill=BACKGROUND, outline="#2C3D53", width=2 * SCALE)
+    text(draw, (206, 62), "对讲机", 22, MUTED, bold=True)
+    draw.ellipse(coords(153, 91, 259, 197), fill="#132237", outline=color, width=2 * SCALE)
+    if key == "Searching":
+        for radius in (13, 23, 33):
+            draw.arc(coords(206 - radius, 153 - radius, 206 + radius, 153 + radius),
+                     217, 323, fill=color, width=4 * SCALE)
+        draw.ellipse(coords(202, 152, 210, 160), fill=color)
+    elif key == "Idle":
+        draw.rounded_rectangle(coords(197, 118, 215, 151), radius=8 * SCALE, outline=color,
+                               width=4 * SCALE)
+        draw.arc(coords(189, 131, 223, 162), 0, 180, fill=color, width=4 * SCALE)
+        draw.line(coords(206, 162, 206, 171), fill=color, width=4 * SCALE)
+        draw.line(coords(197, 171, 215, 171), fill=color, width=4 * SCALE)
+    else:
+        bars = (12, 27, 42, 31, 17)
+        if key == "Receiving":
+            bars = tuple(reversed(bars))
+        for i, height in enumerate(bars):
+            x = 178 + i * 13
+            draw.rounded_rectangle(coords(x, 144 - height / 2, x + 5, 144 + height / 2),
+                                   radius=2 * SCALE, fill=color)
+    text(draw, (206, 224), label, 37, color, bold=True)
+
+    for center, title in ((152, "对讲频道"), (260, "射频信道")):
+        draw.rounded_rectangle(coords(center - 49, 267, center + 49, 332),
+                               radius=17 * SCALE, fill=CARD, outline="#2B3D52",
+                               width=SCALE)
+        text(draw, (center, 284), title, 15, MUTED)
+    text(draw, (206, 357), hint, 17, MUTED)
+    return image.resize((SIZE, SIZE), Image.Resampling.LANCZOS)
+
+
+def digit(value):
+    image = Image.new("RGB", (DIGIT_WIDTH * SCALE, DIGIT_HEIGHT * SCALE), CARD)
+    text(ImageDraw.Draw(image), (DIGIT_WIDTH / 2, DIGIT_HEIGHT / 2),
+         value, 25, TEXT, mono=True)
+    return image.resize((DIGIT_WIDTH, DIGIT_HEIGHT), Image.Resampling.LANCZOS)
+
+
+def rgb565(rgb):
+    r, g, b = rgb
+    return (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+
+
+def wire565(rgb565_value):
+    return ((rgb565_value & 0xFF) << 8) | (rgb565_value >> 8)
+
+
+def quantize(image):
+    result = Image.new("RGB", image.size)
+    values = (rgb565(pixel) for pixel in image.get_flattened_data())
+    result.putdata([((v >> 11) * 255 // 31, ((v >> 5) & 63) * 255 // 63,
+                     (v & 31) * 255 // 31) for v in values])
+    return result
+
+
+def run_length(image):
+    for value, pixels in groupby(map(rgb565, image.get_flattened_data())):
+        count = sum(1 for _ in pixels)
+        while count > 65535:
+            yield 65535, wire565(value)
+            count -= 65535
+        yield count, wire565(value)
+
+
+def write_values(file, values, width):
+    for i in range(0, len(values), width):
+        file.write("    " + ", ".join(values[i:i + width]) + ",\n")
+
+
+def write_audio_menu_labels():
+    labels = (
+        ("SettingsTitle", "对讲设置", 25),
+        ("SpeakerLabel", "扬声器音量", 19),
+        ("MicrophoneLabel", "麦克风灵敏度", 19),
+        ("RadioLabel", "射频信道", 19),
+        ("WalkieLabel", "对讲频道", 19),
+        ("ReturnLabel", "返回", 19),
+        ("AutoLabel", "自动", 19),
+        ("SelectHint", "滚动选择  ·  按下调整", 15),
+        ("EditHint", "滚动调整  ·  按下保存", 15),
+        ("ReturnHint", "按下返回对讲", 15),
+        ("SaveFailedHint", "保存失败  ·  按下重试", 15),
+        ("PercentUnit", "%", 16),
+        ("DecibelUnit", "dB", 16),
+    ) + tuple((f"AudioDigit{value}", str(value), 24) for value in range(10))
+    with (ROOT / "main" / "watcher_audio_menu_labels.inc").open(
+            "w", encoding="utf-8", newline="\n") as out:
+        out.write("// Generated by tools/generate_watcher_ui.py. Label masks are MSB first.\n")
+        for name, label, size in labels:
+            face = "consolab.ttf" if name.startswith("AudioDigit") else "msyhbd.ttc"
+            font = ImageFont.truetype(str(FONTS / face), size * SCALE)
+            left, top, right, bottom = font.getbbox(label)
+            mask = Image.new("L", (right - left, bottom - top))
+            ImageDraw.Draw(mask).text((-left, -top), label, font=font, fill=255)
+            mask = mask.resize(((mask.width + 1) // SCALE, (mask.height + 1) // SCALE),
+                               Image.Resampling.LANCZOS)
+            packed = []
+            for y in range(mask.height):
+                for x in range(0, mask.width, 8):
+                    packed.append(sum((mask.getpixel((x + bit, y)) >= 113) << (7 - bit)
+                                      for bit in range(min(8, mask.width - x))))
+            out.write(f"constexpr uint8_t k{name}Bits[] = {{\n")
+            write_values(out, [f"0x{value:02x}" for value in packed], 16)
+            out.write(f"}};\nconstexpr MenuLabel k{name}{{{mask.width}, {mask.height}, k{name}Bits}};\n")
+
+
+def main():
+    write_audio_menu_labels()
+    images = [(state[0], render_state(state)) for state in STATES]
+    digits = [digit(value) for value in "0123456789-"]
+    with (ROOT / "main" / "watcher_ui_assets.inc").open("w", encoding="utf-8", newline="\n") as out:
+        out.write("// Generated by tools/generate_watcher_ui.py. Pixels are in SPI wire order.\n")
+        out.write(f"constexpr int kDisplaySize = {SIZE};\n")
+        out.write(f"constexpr int kDigitWidth = {DIGIT_WIDTH};\n")
+        out.write(f"constexpr int kDigitHeight = {DIGIT_HEIGHT};\n")
+        out.write(f"constexpr int kDigitY = {DIGIT_Y};\n")
+        out.write(f"constexpr int kChannelX = {CHANNEL_X};\n")
+        out.write(f"constexpr int kRadioX = {RADIO_X};\n")
+        for key, image in images:
+            runs = list(run_length(image))
+            assert sum(n for n, _ in runs) == SIZE * SIZE
+            out.write(f"constexpr PixelRun k{key}[] = {{\n")
+            write_values(out, [f"{{{n}, 0x{color:04x}}}" for n, color in runs], 8)
+            out.write("};\n")
+        out.write("constexpr uint16_t kDigits[11][kDigitWidth * kDigitHeight] = {\n")
+        for image in digits:
+            out.write("    {\n")
+            write_values(out, [f"0x{wire565(rgb565(pixel)):04x}" for pixel in
+                               image.get_flattened_data()], 12)
+            out.write("    },\n")
+        out.write("};\n")
+
+    preview = Image.new("RGB", (904, 904), "#202836")
+    for i, (key, state_image) in enumerate(images):
+        image = state_image.copy()
+        for x, values in ((CHANNEL_X, (0, 1)), (RADIO_X, (10, 10) if key == "Searching" else (0, 9))):
+            for offset, value in enumerate(values):
+                image.paste(digits[value], (x + DIGIT_WIDTH * offset, DIGIT_Y))
+        preview.paste(quantize(image), (28 + (i % 2) * 436, 28 + (i // 2) * 436))
+    preview.save(ROOT / "watcher-ui-preview.png", optimize=True)
+
+
+if __name__ == "__main__":
+    main()
