@@ -7,8 +7,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "watcher_audio_menu.h"
+#include "wifi_setup.h"
 
 enum class ChargeState : uint8_t;
+namespace nationwide {
+enum class PeerStatus : uint8_t;
+enum class TalkStatus : uint8_t;
+}
 enum class DisplayMode : uint8_t { Searching, Idle, Sending, Receiving };
 
 struct DisplayState {
@@ -18,11 +23,20 @@ struct DisplayState {
     int battery_percent;
     SettingsMenu settings;
     ChargeState charge;
+    uint8_t wifi_signal;
+    bool relay_connected;
+    bool wifi_configured;
+    nationwide::SetupView setup;
+    nationwide::PeerStatus peer;
+    nationwide::TalkStatus talk_status;
 
     bool operator==(const DisplayState& other) const {
         return mode == other.mode && logical_channel == other.logical_channel &&
                radio_channel == other.radio_channel && battery_percent == other.battery_percent &&
-               settings.Pack() == other.settings.Pack() && charge == other.charge;
+               settings.Pack() == other.settings.Pack() && charge == other.charge &&
+               wifi_signal == other.wifi_signal && relay_connected == other.relay_connected &&
+               wifi_configured == other.wifi_configured && setup == other.setup &&
+               peer == other.peer && talk_status == other.talk_status;
     }
 };
 

@@ -11,6 +11,8 @@
 #include "esp_lcd_panel_vendor.h"
 #include "freertos/task.h"
 #include "passport_board.h"
+#include "network_display.h"
+#include "wifi_signal_icon.h"
 
 namespace {
 
@@ -166,6 +168,8 @@ void DrawBattery(const Band& band, const DisplayState& state) {
     }
 }
 
+void NetworkText(const Band& band, const char32_t* text, int center, int top, uint16_t color);
+
 void DrawHome(const Band& band, const DisplayState& state) {
     const auto& style = kModeStyles[static_cast<unsigned>(state.mode)];
     band.Rect(12, 62, 216, 144, kCard);
@@ -174,7 +178,12 @@ void DrawHome(const Band& band, const DisplayState& state) {
         band.Rect(99 + i * 9, 104 - style.bars[i] / 2, 5, style.bars[i], style.color);
     }
     band.Center(style.label, 120, 149, style.color, kCard);
-    band.Center(style.hint, 120, 182, kMuted, kCard);
+    const auto* notice = nationwide::ConnectionNotice(state.talk_status, state.peer);
+    if (notice != nullptr && state.mode != DisplayMode::Sending && state.mode != DisplayMode::Receiving) {
+        NetworkText(band, notice, 120, 175, state.talk_status == nationwide::TalkStatus::Idle ? kMuted : kAmber);
+    } else {
+        band.Center(style.hint, 120, 182, kMuted, kCard);
+    }
 
     const auto tile = [&](int x, const Mask& label, uint8_t channel) {
         band.Rect(x, 224, 103, 72, kCard);
@@ -196,13 +205,49 @@ struct SettingRow {
     const Mask* unit = nullptr;
 };
 
+void NetworkText(const Band& band, const char32_t* text, int center, int top, uint16_t color) {
+    const int start = center - nationwide::NetworkTextWidth(text) / 2;
+    for (int row = std::max(top, band.top);
+         row < std::min(top + nationwide::kNetworkTextHeight, band.top + kBandRows); ++row) {
+        nationwide::DrawNetworkTextRow(text, start, row - top, [&](int x) {
+            band.Rect(x, row, 1, 1, color);
+        });
+    }
+}
+
+void DrawNetworkOption(const Band& band, const SettingsMenu& menu, SettingsItem item, int y) {
+    const bool selected = menu.item == item;
+    band.Rect(12, y, 216, 30, kCard);
+    if (selected) band.Rect(12, y, 3, 30, kGreen);
+    NetworkText(band, nationwide::NetworkSettingLabel(item), 120, y + 7, selected ? kGreen : kText);
+}
+
 void DrawSettings(const Band& band, const SettingsMenu& menu) {
+    if (menu.phase == SettingsPhase::Confirm) {
+        const bool reset = menu.item == SettingsItem::Factory;
+        band.Rect(12, 85, 216, 140, kCard);
+        NetworkText(band, reset ? U"恢复出厂设置" : U"远程对讲已恢复", 120, 104, kText);
+        if (reset) NetworkText(band, U"将清除 Wi-Fi 和本机设置", 120, 132, kMuted);
+        NetworkText(band, reset ? U"取消" : U"留在近距", 65, 184, menu.confirmed ? kMuted : kGreen);
+        NetworkText(band, reset ? U"确认" : U"切换", 175, 184, menu.confirmed ? kAmber : kMuted);
+        if (menu.save_failed) band.Center(kSaveError, 120, 259, kRed, kBackground);
+        return;
+    }
+    if (menu.item >= SettingsItem::Network) {
+        int y = 60;
+        for (int item = static_cast<int>(SettingsItem::Network);
+             item <= static_cast<int>(SettingsItem::Return); ++item, y += 34) {
+            DrawNetworkOption(band, menu, static_cast<SettingsItem>(item), y);
+        }
+        band.Center(menu.save_failed ? kSaveError : kSelect, 120, 282,
+                    menu.save_failed ? kRed : kMuted, kBackground);
+        return;
+    }
     const SettingRow rows[] = {
         {SettingsItem::Speaker, kSpeaker, menu.levels.speaker, &kPercent},
         {SettingsItem::Microphone, kMicrophone, menu.levels.microphone, &kDecibels},
         {SettingsItem::Radio, kRadio, menu.channels.rf},
         {SettingsItem::Walkie, kWalkie, menu.channels.walkie},
-        {SettingsItem::Return, kReturn, 0},
     };
     int y = 62;
     for (const auto& row : rows) {
@@ -234,6 +279,7 @@ void DrawSettings(const Band& band, const SettingsMenu& menu) {
         }
         y += 41;
     }
+    DrawNetworkOption(band, menu, SettingsItem::Network, y);
     if (menu.save_failed) {
         band.Center(kSaveError, 120, 282, kRed, kBackground);
     } else {
@@ -247,11 +293,38 @@ void DrawBand(const Band& band, const DisplayState& state) {
     const auto& title = settings_open ? kSettings : kTitle;
     band.Text(title, 12, 25 - title.height / 2, kText, kBackground);
     DrawBattery(band, state);
+    if (state.relay_connected) {
+        for (int y = 0; y < nationwide::kRelayIconHeight; ++y) {
+            for (int x = 0; x < nationwide::kRelayIconWidth; ++x) {
+                if (nationwide::kRelayIconRows[y] & (uint32_t{1} << x)) {
+                    band.Rect(137 + x, 19 + y, 1, 1, kGreen);
+                }
+            }
+        }
+    }
+    if (state.wifi_signal != 0) {
+        for (int y = 0; y < nationwide::kWifiIconHeight; ++y) {
+            for (int x = 0; x < nationwide::kWifiIconWidth; ++x) {
+                const auto level = nationwide::WifiIconPixel(x, y);
+                if (level != 0) {
+                    band.Rect(175 + x, 18 + y, 1, 1, level <= state.wifi_signal ? kBlue : kRule);
+                }
+            }
+        }
+    }
     band.Rect(12, 50, 216, 1, kRule);
-    if (settings_open) {
+    if (state.setup.status != nationwide::SetupStatus::Idle) {
+        band.Rect(12, 68, 216, 218, kCard);
+        nationwide::DrawSetupLines(state.setup, [&](int line, const char32_t* value) {
+            NetworkText(band, value, 120, 85 + 34 * line, line == 0 ? kGreen : kText);
+        });
+    } else if (settings_open) {
         DrawSettings(band, state.settings);
     } else {
         DrawHome(band, state);
+        if (!state.relay_connected && state.mode != DisplayMode::Searching) {
+            NetworkText(band, state.wifi_configured ? U"近距" : U"近距 · 未配网", 120, 299, kMuted);
+        }
     }
 }
 

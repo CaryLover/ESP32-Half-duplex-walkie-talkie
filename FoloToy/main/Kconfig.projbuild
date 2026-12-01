@@ -25,3 +25,5 @@ menu "FoloToy AI Passport walkie-talkie"
             Set the same CH number on both devices.
 
 endmenu
+
+rsource "../../Nationwide/firmware/Kconfig.national"

@@ -1,0 +1,43 @@
+menu "Nationwide walkie-talkie"
+
+    config WALKIE_NATIONAL_WIFI_SSID
+        string "Legacy 2.4 GHz Wi-Fi SSID"
+        default ""
+        help
+            Leave empty for phone setup. A nonempty value provides an initial
+            profile until the device saves or resets its Wi-Fi settings.
+
+    config WALKIE_NATIONAL_WIFI_PASSWORD
+        string "Legacy Wi-Fi password"
+        default ""
+
+    config WALKIE_NATIONAL_DEVICE_ID
+        string "Device ID and MQTT username"
+        default ""
+        help
+            Assign each radio a unique ID of 1 to 32 ASCII letters, digits,
+            underscores or hyphens. Match the MQTT and relay device settings.
+
+    config WALKIE_NATIONAL_MQTT_PASSWORD
+        string "MQTT device password"
+        default ""
+
+    config WALKIE_NATIONAL_MQTT_HOST
+        string "MQTT broker hostname or IPv4 address"
+        default ""
+
+    config WALKIE_NATIONAL_MQTT_PORT
+        int "MQTT broker TCP port"
+        range 1 65535
+        default 1883
+
+    config WALKIE_NATIONAL_UDP_HOST
+        string "Audio relay hostname or IPv4 address"
+        default ""
+
+    config WALKIE_NATIONAL_UDP_PORT
+        int "Audio relay UDP port"
+        range 1 65535
+        default 40100
+
+endmenu

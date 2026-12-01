@@ -3,5 +3,7 @@ build-battery/
 managed_components/
 __pycache__/
 sdkconfig.old
+sdkconfig.nationwide
+sdkconfig.nationwide.old
 watcher-backup-*/
 nvsfactory.bin

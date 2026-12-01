@@ -26,3 +26,5 @@ menu "Watcher walkie-talkie"
             Set the same CH number in the AI Passport walkie-talkie menu.
 
 endmenu
+
+rsource "../../Nationwide/firmware/Kconfig.national"

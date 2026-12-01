@@ -294,12 +294,13 @@ int WatcherAudio::BatteryPercent() {
     return std::clamp(percent, 0, 100);
 }
 
-esp_err_t WatcherAudio::PowerOff() {
+esp_err_t WatcherAudio::PowerOff(void (*before_power_off)()) {
     uint8_t input = 0;
     ESP_RETURN_ON_ERROR(ReadInputs(input), kTag, "read USB power state");
     if ((input & kUsbPowerMask) == 0) {
         return ESP_ERR_INVALID_STATE;
     }
+    before_power_off();
     // Seeed's shutdown sequence releases the system power latch.
     return WriteExpander(kOutputRegister, kActiveOutputs & ~kSystemPower);
 }

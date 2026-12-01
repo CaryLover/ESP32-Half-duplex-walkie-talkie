@@ -16,8 +16,10 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "esp_system.h"
 #include "sdkconfig.h"
 
+#include "nationwide_link.h"
 #include "passport_packet.h"
 #include "watcher_audio.h"
 #include "watcher_display.h"
@@ -33,6 +35,7 @@ constexpr bool kAutoRfChannel = true;
 constexpr bool kAutoRfChannel = false;
 #endif
 constexpr uint8_t kLogicalChannel = CONFIG_WALKIE_LOGICAL_CHANNEL;
+constexpr RadioSettings kEmergencyChannels{1, 1};
 constexpr RadioSettings kDefaultChannels{
     kAutoRfChannel ? kAutoRadio : static_cast<uint8_t>(kRfChannel), kLogicalChannel
 };
@@ -56,6 +59,7 @@ constexpr uint32_t kScanChannelMask = 0x0f;
 constexpr uint32_t kScanCountStep = kScanChannelMask + 1;
 constexpr TickType_t kMaxTransmitAge = pdMS_TO_TICKS(100);
 constexpr TickType_t kReceiveStatsWindow = pdMS_TO_TICKS(160);
+constexpr TickType_t kLocalQuietTime = pdMS_TO_TICKS(500);
 constexpr TickType_t kDisplayRefresh = pdMS_TO_TICKS(75);
 constexpr TickType_t kReceiveIndicatorHold = pdMS_TO_TICKS(350);
 constexpr TickType_t kScreenIdle = pdMS_TO_TICKS(30000);
@@ -70,11 +74,14 @@ struct PendingAudio {
     walkie::Packet packet;
     TickType_t captured_at;
     uint32_t ptt_state;
+    uint32_t sequence;
 };
 
 struct ReceivedAudio {
     walkie::Packet packet;
     uint32_t revision;
+    uint32_t sequence;
+    bool remote_sequence;
 };
 
 enum class ButtonAction {
@@ -96,6 +103,7 @@ QueueHandle_t transmit_queue;
 SemaphoreHandle_t transmit_ready;
 // The low bit is the button state. Each edge invalidates pending audio from the previous press.
 std::atomic<uint32_t> ptt_state{0};
+std::atomic<nationwide::Route> press_route{nationwide::Route::Local};
 std::atomic<uint32_t> voice_ready_state{0};
 std::atomic<uint32_t> scan_window{0};
 std::atomic<uint8_t> walkie_channel{kLogicalChannel};
@@ -105,6 +113,7 @@ std::atomic<uint32_t> rx_frames{0};
 std::atomic<TickType_t> last_played_at{0};
 std::atomic<uint32_t> last_played_revision{0};
 std::atomic<uint8_t> active_rf_channel{0};
+std::atomic<TickType_t> last_local_activity{0};
 std::atomic<bool> screen_awake{true};
 std::atomic<ChargeState> charge_state{ChargeState::Off};
 std::atomic<uint32_t> tx_errors{0};
@@ -232,23 +241,68 @@ bool IsTalking() {
     return (ptt_state.load() & 1u) != 0;
 }
 
-void SetTalking(bool pressed) {
+bool HasAudioRoute() {
+    const auto route = nationwide::CurrentRoute();
+    return route == nationwide::Route::Online ||
+           (route == nationwide::Route::Local && active_rf_channel.load() != 0);
+}
+
+bool CanSendAudio(uint32_t state) {
+    if ((state & 1u) == 0 || state != ptt_state.load()) {
+        return false;
+    }
+    if (press_route.load() == nationwide::Route::Online) {
+        return nationwide::HasGrant(state);
+    }
+    return nationwide::CurrentRoute() == nationwide::Route::Local && active_rf_channel.load() != 0;
+}
+
+void ResetReceiveAudio() {
+    ++radio_revision;
+}
+
+bool SetTalking(bool pressed) {
     const uint32_t previous = ptt_state.load();
     if (((previous & 1u) != 0) == pressed) {
-        return;
+        return false;
     }
-    ptt_state.store(previous + 1);
+    const uint32_t next = previous + 1;
+    if (pressed) {
+        const auto route = nationwide::CurrentRoute();
+        if (route != nationwide::Route::Online &&
+            (route != nationwide::Route::Local || active_rf_channel.load() == 0)) {
+            return false;
+        }
+        press_route.store(route);
+        ResetReceiveAudio();
+    }
+    ptt_state.store(next);
+    nationwide::SetPress(pressed && press_route.load() == nationwide::Route::Online ? next : 0);
     if (!pressed) {
         xQueueReset(transmit_queue);
     }
     ESP_LOGI(kTag, "%s", pressed ? "PTT down" : "PTT up");
+    return true;
+}
+
+void OnNationwideReceive(const walkie::Packet& packet, uint32_t sequence, bool remote_sequence) {
+    const uint32_t revision = radio_revision.load();
+    if (IsTalking()) {
+        return;
+    }
+    const ReceivedAudio frame{packet, revision, sequence, remote_sequence};
+    ++rx_air_frames;
+    if (xQueueSend(receive_queue, &frame, 0) != pdTRUE) {
+        ++rx_overflows;
+    }
 }
 
 void OnReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-    if (data == nullptr || len != static_cast<int>(sizeof(walkie::Packet)) || IsTalking()) {
+    const uint32_t revision = radio_revision.load();
+    if (nationwide::CurrentRoute() != nationwide::Route::Local || data == nullptr ||
+        len != static_cast<int>(sizeof(walkie::Packet)) || IsTalking()) {
         return;
     }
-    const uint32_t revision = radio_revision.load();
     if (data[0] == walkie::kMagic && data[1] == walkie::kVersion &&
         data[2] == walkie_channel.load()) {
         const uint8_t channel = active_rf_channel.load();
@@ -259,14 +313,16 @@ void OnReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
             while (received_on != 0 && received_on == (window & kScanChannelMask) &&
                    revision == radio_revision.load()) {
                 if (scan_window.compare_exchange_weak(window, window + kScanCountStep)) {
+                    last_local_activity.store(xTaskGetTickCount());
                     break;
                 }
             }
             return;
         }
-        if (received_on != channel) {
+        if (received_on != channel || revision != radio_revision.load()) {
             return;
         }
+        last_local_activity.store(xTaskGetTickCount());
         if (info != nullptr && info->rx_ctrl != nullptr) {
             rx_rssi.store(info->rx_ctrl->rssi);
             // Measure sequence gaps before audio buffering and concealment.
@@ -321,6 +377,7 @@ void StartRadio(uint8_t channel) {
     ESP_ERROR_CHECK(esp_wifi_init(&config));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    nationwide::Initialize({ResetReceiveAudio, OnNationwideReceive});
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
@@ -333,10 +390,6 @@ void StartRadio(uint8_t channel) {
     ESP_ERROR_CHECK(esp_now_add_peer(&peer));
     ESP_ERROR_CHECK(esp_now_register_send_cb(OnTransmit));
     ESP_ERROR_CHECK(esp_now_register_recv_cb(OnReceive));
-}
-
-void ResetReceiveAudio() {
-    ++radio_revision;
 }
 
 esp_err_t SetRfChannel(uint8_t channel) {
@@ -447,12 +500,66 @@ private:
     bool tuned_ = false;
 };
 
+void SetWalkieChannel(uint8_t channel);
+
+void PollRadio(TickType_t now, RfScan& scan, bool idle, bool wants_talk) {
+    const auto route = nationwide::CurrentRoute();
+    if (route == nationwide::Route::Probing && wants_talk) {
+        nationwide::CancelProbe();
+    }
+    if (route == nationwide::Route::Restoring) {
+        wifi_ap_record_t ap{};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            return;
+        }
+        const bool emergency = nationwide::RestoreEmergency();
+        const uint8_t restore = emergency ? kEmergencyChannels.rf : active_rf_channel.load();
+        if (SetRfChannel(restore == 0 ? kEmergencyChannels.rf : restore) == ESP_OK) {
+            vTaskDelay(kChannelSettle);
+            if (emergency) {
+                scan.Stop();
+                SetWalkieChannel(kEmergencyChannels.walkie);
+            }
+            active_rf_channel.store(restore);
+            nationwide::LocalRestored();
+            if (restore == 0) {
+                scan.Restart();
+            }
+        }
+        return;
+    }
+    if (route != nationwide::Route::Local) {
+        return;
+    }
+    scan.Poll(now);
+    if (!idle) {
+        last_local_activity.store(now);
+        return;
+    }
+    const auto last_activity = last_local_activity.load();
+    if (xTaskGetTickCount() - last_activity >= kLocalQuietTime && nationwide::ProbeDue(now) &&
+        xSemaphoreTake(transmit_ready, 0) == pdTRUE) {
+        scan.Stop();
+        nationwide::BeginProbe();
+        xSemaphoreGive(transmit_ready);
+    }
+}
+
+void SetWalkieChannel(uint8_t channel) {
+    walkie_channel.store(channel);
+    ResetReceiveAudio();
+}
+
 esp_err_t ApplyRadioSettings(RadioSettings next, RadioSettings previous, bool rescan,
                              RfScan& scan) {
     const bool changed = next.Pack() != previous.Pack();
+    if (nationwide::CurrentRoute() != nationwide::Route::Local) {
+        return changed ? SaveSetting(kChannelsKey, next.Pack()) : ESP_OK;
+    }
+
     const uint8_t old_rf = active_rf_channel.load();
     const bool retune_manually = next.rf != kAutoRadio && next.rf != old_rf;
-    if (!changed && !rescan && !retune_manually) {
+    if (!changed && !rescan && !retune_manually && walkie_channel.load() == next.walkie) {
         return ESP_OK;
     }
 
@@ -488,8 +595,7 @@ esp_err_t ApplyRadioSettings(RadioSettings next, RadioSettings previous, bool re
         }
     }
 
-    walkie_channel.store(next.walkie);
-    ResetReceiveAudio();
+    SetWalkieChannel(next.walkie);
     if (next.rf == kAutoRadio && (rescan || old_rf == 0)) {
         scan.Restart();
     } else if (next.rf != kAutoRadio) {
@@ -501,9 +607,63 @@ esp_err_t ApplyRadioSettings(RadioSettings next, RadioSettings previous, bool re
 
 void ClickSettingsMenu(SettingsMenu& menu, AudioLevels& saved_levels, RadioSettings& saved_channels,
                        RfScan& scan) {
-    if (!menu.Editing()) {
-        menu.phase = menu.item == SettingsItem::Return ? SettingsPhase::Closed : SettingsPhase::Edit;
+    if (menu.phase == SettingsPhase::Confirm) {
+        if (menu.item == SettingsItem::Factory && menu.confirmed) {
+            SetTalking(false);
+            nationwide::RequestLocal();
+            const auto reset = nationwide::RequestFactoryReset(kAudioNamespace, kEmergencyChannels.Pack());
+            if (reset == ESP_OK) esp_restart();
+            menu.save_failed = true;
+            return;
+        }
+        if (menu.item == SettingsItem::Remote) {
+            if (menu.confirmed) {
+                menu.save_failed = !nationwide::RequestOnline();
+                if (menu.save_failed) return;
+            }
+            nationwide::DismissRecovery();
+            menu.phase = SettingsPhase::Closed;
+        } else {
+            menu.phase = SettingsPhase::Select;
+        }
         return;
+    }
+    if (!menu.Editing()) {
+        menu.save_failed = false;
+        switch (menu.item) {
+        case SettingsItem::Network:
+            menu.save_failed = !nationwide::StartWifiSetup();
+            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+            return;
+        case SettingsItem::Local:
+            nationwide::RequestLocal();
+            if (nationwide::CurrentRoute() == nationwide::Route::Local) {
+                menu.save_failed = ApplyRadioSettings(kEmergencyChannels, kEmergencyChannels,
+                                                      false, scan) != ESP_OK;
+            }
+            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+            return;
+        case SettingsItem::Preset:
+            menu.save_failed = nationwide::CurrentRoute() != nationwide::Route::Local ||
+                               ApplyRadioSettings(saved_channels, saved_channels,
+                                                  saved_channels.rf == kAutoRadio, scan) != ESP_OK;
+            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+            return;
+        case SettingsItem::Remote:
+            menu.save_failed = !nationwide::RequestOnline();
+            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+            return;
+        case SettingsItem::Factory:
+            menu.confirmed = false;
+            menu.phase = SettingsPhase::Confirm;
+            return;
+        case SettingsItem::Return:
+            menu.phase = SettingsPhase::Closed;
+            return;
+        default:
+            menu.phase = SettingsPhase::Edit;
+            return;
+        }
     }
 
     esp_err_t result = ESP_OK;
@@ -533,10 +693,13 @@ void CaptureAudio(void*) {
     walkie::AdpcmState state;
     PendingAudio pending{};
     uint8_t seq = 0;
+    uint32_t remote_sequence = 0;
+    uint32_t sequence_press = 0;
     int burst_peak = 0;
 
     while (true) {
         const uint32_t capture_state = voice_ready_state.load();
+        const bool enabled = CanSendAudio(capture_state);
         if (audio.Read(pcm, walkie::kFrameSamples) != ESP_CODEC_DEV_OK) {
             pending.ptt_state = 0;
             ESP_LOGW(kTag, "Microphone read failed");
@@ -544,7 +707,7 @@ void CaptureAudio(void*) {
             continue;
         }
 
-        const bool talking = (capture_state & 1u) != 0 && capture_state == ptt_state.load();
+        const bool talking = enabled && CanSendAudio(capture_state);
         // Hold back one frame so a wheel click near release stays out of the transmit queue.
         if (talking && pending.ptt_state == capture_state) {
             if (xQueueSend(transmit_queue, &pending, 0) != pdTRUE) {
@@ -563,6 +726,13 @@ void CaptureAudio(void*) {
         // Match FoloToy: keep the encoder and sequence running between transmissions.
         pending.captured_at = xTaskGetTickCount();
         pending.ptt_state = talking ? capture_state : 0;
+        if (talking) {
+            if (sequence_press != capture_state) {
+                sequence_press = capture_state;
+                remote_sequence = 0;
+            }
+            pending.sequence = remote_sequence++;
+        }
         auto& packet = pending.packet;
         packet.magic = walkie::kMagic;
         packet.version = walkie::kVersion;
@@ -576,16 +746,27 @@ void TransmitAudio(void*) {
     PendingAudio frame{};
     while (true) {
         if (xQueueReceive(transmit_queue, &frame, portMAX_DELAY) != pdTRUE ||
-            frame.ptt_state != ptt_state.load()) {
+            !CanSendAudio(frame.ptt_state)) {
             continue;
         }
         const TickType_t age = xTaskGetTickCount() - frame.captured_at;
-        if (age >= kMaxTransmitAge ||
-            xSemaphoreTake(transmit_ready, kMaxTransmitAge - age) != pdTRUE) {
+        if (age >= kMaxTransmitAge) {
             ++tx_stale;
             continue;
         }
-        if (frame.ptt_state != ptt_state.load() || active_rf_channel.load() == 0) {
+        if (press_route.load() == nationwide::Route::Online) {
+            if (nationwide::SendVoice(frame.ptt_state, frame.sequence, frame.packet)) {
+                ++tx_frames;
+            } else {
+                ++tx_errors;
+            }
+            continue;
+        }
+        if (xSemaphoreTake(transmit_ready, kMaxTransmitAge - age) != pdTRUE) {
+            ++tx_stale;
+            continue;
+        }
+        if (!CanSendAudio(frame.ptt_state) || press_route.load() != nationwide::Route::Local) {
             xSemaphoreGive(transmit_ready);
             continue;
         }
@@ -615,10 +796,15 @@ void FadeFrom(int16_t* pcm, int16_t previous_sample) {
 
 class PttTone {
 public:
-    void Mix(int16_t* pcm, uint32_t state) {
+    void Mix(int16_t* pcm, uint32_t state, bool can_send) {
         if (state != state_) {
+            const bool pressed = (state & 1u) != 0;
+            if (pressed && !can_send) {
+                return;
+            }
+            const bool was_pressed = (state_ & 1u) != 0;
             state_ = state;
-            offset_ = 0;
+            offset_ = pressed || was_pressed ? 0 : kPttToneSamples;
             submitted_ = false;
         }
         constexpr int kPhaseCount = 32;
@@ -663,7 +849,7 @@ void PlayAudio(void*) {
     bool previous_audio = false;
     unsigned prefill_age = 0;
     uint8_t conceal_count = 0;
-    uint8_t next_seq = 0;
+    uint32_t next_seq = 0;
     int16_t previous_sample = 0;
     uint32_t playback_revision = radio_revision.load();
     PttTone tone;
@@ -683,7 +869,7 @@ void PlayAudio(void*) {
         bool audible = false;
         bool fade = false;
         auto queued = uxQueueMessagesWaiting(receive_queue);
-        if (IsTalking() || active_rf_channel.load() == 0) {
+        if (IsTalking() || !HasAudioRoute()) {
             if (queued != 0) {
                 xQueueReset(receive_queue);
             }
@@ -699,9 +885,12 @@ void PlayAudio(void*) {
             const bool available = xQueuePeek(receive_queue, &frame, 0) == pdTRUE &&
                                    frame.revision == revision;
             const auto& packet = frame.packet;
-            const uint8_t gap = available && !buffering
-                                    ? static_cast<uint8_t>(packet.seq - next_seq) : 0;
-            if (available && gap >= 256 - kMaxConcealedFrames) {
+            const uint32_t sequence = frame.remote_sequence ? frame.sequence : packet.seq;
+            const uint32_t delta = available && !buffering ? sequence - next_seq : 0;
+            const uint32_t gap = frame.remote_sequence ? delta : static_cast<uint8_t>(delta);
+            const bool late = frame.remote_sequence ? gap >= 0x80000000u
+                                                    : gap >= 256 - kMaxConcealedFrames;
+            if (available && late) {
                 xQueueReceive(receive_queue, &frame, 0);
                 ++rx_late;
                 continue;
@@ -714,7 +903,7 @@ void PlayAudio(void*) {
                     continue;
                 }
                 walkie::DecodeFrame(packet, pcm);
-                next_seq = packet.seq + 1;
+                next_seq = sequence + 1;
                 fade = conceal_count != 0 || gap != 0;
                 conceal_count = 0;
                 buffering = false;
@@ -735,7 +924,7 @@ void PlayAudio(void*) {
             }
         }
 
-        if (radio_revision.load() != revision || active_rf_channel.load() == 0) {
+        if (radio_revision.load() != revision || !HasAudioRoute() || IsTalking()) {
             audible = false;
         }
         if (!audible) {
@@ -747,7 +936,8 @@ void PlayAudio(void*) {
         previous_audio = audible;
         previous_sample = pcm[walkie::kFrameSamples - 1];
 
-        tone.Mix(pcm, ptt_state.load());
+        const uint32_t press = ptt_state.load();
+        tone.Mix(pcm, press, CanSendAudio(press));
         if (audio.Write(pcm, walkie::kFrameSamples) != ESP_CODEC_DEV_OK) {
             ESP_LOGW(kTag, "Speaker write failed");
             vTaskDelay(kFrameTime);
@@ -762,17 +952,21 @@ bool IsReceiving(TickType_t now) {
 }
 
 DisplayState CurrentDisplayState(int battery_percent, TickType_t now) {
-    const uint8_t channel = active_rf_channel.load();
+    const auto route = nationwide::CurrentRoute();
+    const uint8_t channel = route == nationwide::Route::Online ? nationwide::AccessPointChannel()
+                          : route == nationwide::Route::Local ? active_rf_channel.load() : 0;
     DisplayMode mode = DisplayMode::Idle;
-    if (channel == 0) {
+    if (!HasAudioRoute()) {
         mode = DisplayMode::Searching;
-    } else if (IsTalking()) {
+    } else if (CanSendAudio(ptt_state.load())) {
         mode = DisplayMode::Sending;
     } else if (IsReceiving(now)) {
         mode = DisplayMode::Receiving;
     }
     return {mode, walkie_channel.load(), channel, battery_percent,
-            SettingsMenu::Unpack(settings_view.load()), charge_state.load()};
+            SettingsMenu::Unpack(settings_view.load()), charge_state.load(), nationwide::WifiSignal(),
+            nationwide::RelayConnected(), nationwide::WifiConfigured(), nationwide::WifiSetupView(),
+            nationwide::RemotePeerStatus(), nationwide::LastTalkStatus()};
 }
 
 esp_err_t RunDisplay() {
@@ -822,9 +1016,6 @@ void PollButton(void*) {
     auto saved_levels = menu.levels;
     auto saved_channels = menu.channels;
     RfScan scan;
-    if (saved_channels.rf == kAutoRadio) {
-        scan.Restart();
-    }
     bool released_after_boot = false;
     bool candidate = true;
     bool short_press = false;
@@ -874,7 +1065,11 @@ void PollButton(void*) {
                         menu.phase = SettingsPhase::Select;
                         menu.item = SettingsItem::Speaker;
                     } else if (action == ButtonAction::MenuClick && held < kTalkHold) {
-                        ClickSettingsMenu(menu, saved_levels, saved_channels, scan);
+                        if (nationwide::WifiSetupView().status != nationwide::SetupStatus::Idle) {
+                            nationwide::CloseWifiSetup();
+                        } else {
+                            ClickSettingsMenu(menu, saved_levels, saved_channels, scan);
+                        }
                     }
                     short_press = action == ButtonAction::PendingTalk && held < kTalkHold;
                     short_released_at = candidate_since;
@@ -883,7 +1078,7 @@ void PollButton(void*) {
                 } else if (released_after_boot) {
                     screen_awake.store(true);
                     press_started = candidate_since;
-                    if (menu.Open()) {
+                    if (menu.Open() || nationwide::WifiSetupView().status != nationwide::SetupStatus::Idle) {
                         action = ButtonAction::MenuClick;
                     } else if (short_press && press_started - short_released_at <= kDoubleTapWindow) {
                         action = ButtonAction::DoubleTapOrPower;
@@ -899,15 +1094,18 @@ void PollButton(void*) {
         }
         const bool button_held = candidate && samples == kDebounceSamples;
         if (button_held && action == ButtonAction::PendingTalk &&
-            now - press_started >= kTalkHold && active_rf_channel.load() != 0) {
+            now - press_started >= kTalkHold && SetTalking(true)) {
             action = ButtonAction::Talking;
-            SetTalking(true);
         }
         if (button_held && (action == ButtonAction::PowerHold || action == ButtonAction::DoubleTapOrPower) &&
             now - press_started >= kPowerOffHold) {
             action = ButtonAction::PowerRequested;
             ESP_LOGI(kTag, "Battery power-off requested");
-            const auto result = audio.PowerOff();
+            const auto result = audio.PowerOff([] {
+                SetTalking(false);
+                nationwide::RequestLocal();
+                vTaskDelay(pdMS_TO_TICKS(180));
+            });
             if (result == ESP_OK) {
                 screen_awake.store(false);
             } else if (result == ESP_ERR_INVALID_STATE) {
@@ -931,8 +1129,25 @@ void PollButton(void*) {
                 audio.SetChargeIndicator(charge);
             }
         }
+        const bool setup_visible = nationwide::WifiSetupView().status != nationwide::SetupStatus::Idle;
+        if (setup_visible || nationwide::LastTalkStatus() != nationwide::TalkStatus::Idle) {
+            screen_awake.store(true);
+            last_activity = now;
+        } else if (!menu.Open() && !button_held && action == ButtonAction::Idle &&
+                   nationwide::CurrentRoute() == nationwide::Route::Local &&
+                   nationwide::RecoveryAvailable() && !IsReceiving(now)) {
+            nationwide::DismissRecovery();
+            menu.phase = SettingsPhase::Confirm;
+            menu.item = SettingsItem::Remote;
+            menu.confirmed = false;
+            menu.save_failed = false;
+            last_activity = now;
+            screen_awake.store(true);
+        }
         settings_view.store(menu.Pack());
-        scan.Poll(xTaskGetTickCount());
+        PollRadio(xTaskGetTickCount(), scan,
+                  released_after_boot && !candidate && !menu.Open() && !IsReceiving(now),
+                  candidate && !menu.Open());
         if (++log_interval == 500) {
             log_interval = 0;
             ESP_LOGI(kTag, "TX=%lu RX=%lu TX_ERR=%lu TX_QFULL=%lu TX_STALE=%lu TX_MAC_FAIL=%lu "
@@ -970,11 +1185,12 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(transmit_ready != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
     xSemaphoreGive(transmit_ready);
     ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(nationwide::ResumeFactoryReset(kAudioNamespace, kEmergencyChannels.Pack()));
     const SettingsMenu menu{ApplyAudioLevels(LoadAudioLevels(), AudioLevels{}), LoadRadioSettings()};
     settings_view.store(menu.Pack());
-    walkie_channel.store(menu.channels.walkie);
-    StartRadio(menu.channels.rf == kAutoRadio ? kRfChannel : menu.channels.rf);
-    active_rf_channel.store(menu.channels.rf);
+    walkie_channel.store(kEmergencyChannels.walkie);
+    StartRadio(kEmergencyChannels.rf);
+    active_rf_channel.store(kEmergencyChannels.rf);
     ESP_LOGI(kTag, "Settings: audio, RF and walkie channels, RF=%u walkie CH=%u",
              static_cast<unsigned>(menu.channels.rf), static_cast<unsigned>(menu.channels.walkie));
     const auto wheel_status = StartWheel();
@@ -992,10 +1208,8 @@ extern "C" void app_main() {
                             pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(TransmitAudio, "walkie_tx", 4096, nullptr, 6, nullptr) ==
                             pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
-    if (menu.channels.rf != kAutoRadio) {
-        ESP_LOGI(kTag, "Ready: Wi-Fi RF %u, walkie CH %u",
-                 static_cast<unsigned>(menu.channels.rf), static_cast<unsigned>(menu.channels.walkie));
-    }
-    ESP_LOGI(kTag, "TX mode: broadcast; station power save disabled");
+    ESP_LOGI(kTag, "Ready: Wi-Fi RF %u, walkie CH %u",
+             static_cast<unsigned>(kEmergencyChannels.rf), static_cast<unsigned>(kEmergencyChannels.walkie));
+    ESP_LOGI(kTag, "ESP-NOW TX mode: broadcast; station power save disabled");
     ESP_LOGI(kTag, "PTT tones: local speaker feedback");
 }

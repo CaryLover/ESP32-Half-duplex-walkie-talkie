@@ -10,6 +10,8 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "network_display.h"
+#include "wifi_signal_icon.h"
 
 namespace {
 
@@ -110,6 +112,30 @@ void PutBattery(uint16_t* pixels, int row, int percent, ChargeState charge) {
     }
 }
 
+void PutWifiSignal(uint16_t* pixels, int row, uint8_t signal) {
+    constexpr int kX = 234;
+    constexpr int kScale = 2;
+    if (signal == 0) return;
+    for (int x = 0; x < nationwide::kWifiIconWidth; ++x) {
+        const auto level = nationwide::WifiIconPixel(x, row / kScale);
+        if (level != 0) {
+            const auto color = level <= signal ? Color565(128, 185, 255) : Color565(44, 61, 83);
+            std::fill_n(pixels + kX + x * kScale, kScale, color);
+        }
+    }
+}
+
+void PutRelayStatus(uint16_t* pixels, int row) {
+    constexpr int kX = 121;
+    constexpr int kScale = 2;
+    const uint32_t bits = nationwide::kRelayIconRows[row / kScale];
+    for (int x = 0; x < nationwide::kRelayIconWidth; ++x) {
+        if (bits & (uint32_t{1} << x)) {
+            std::fill_n(pixels + kX + x * kScale, kScale, Color565(114, 228, 191));
+        }
+    }
+}
+
 struct MenuLabel {
     int width;
     int height;
@@ -206,6 +232,19 @@ void PutSettingsRow(uint16_t* pixels, int row, int y, SettingsItem item, const M
     }
 }
 
+void PutNetworkText(uint16_t* pixels, int row, int x, int y, const char32_t* text, uint16_t color) {
+    nationwide::DrawNetworkTextRow(text, x - nationwide::NetworkTextWidth(text) / 2,
+                                  row - y, [&](int column) { pixels[column] = color; });
+}
+
+void PutNetworkOption(uint16_t* pixels, int row, int y, SettingsItem item, const SettingsMenu& menu) {
+    const bool selected = menu.item == item;
+    const auto color = selected ? Color565(128, 185, 255) : kMenuText;
+    PutRoundedRow(pixels, row, kMenuX + 15, y, kMenuWidth - 30, 28, 8,
+                  selected ? Color565(30, 56, 69) : Color565(25, 41, 57));
+    PutNetworkText(pixels, row, kMenuCenter, y + 6, nationwide::NetworkSettingLabel(item), color);
+}
+
 void PutSettingsMenu(uint16_t* pixels, int row, const SettingsMenu& menu) {
     for (int x = 0; x < kDisplaySize; ++x) {
         const uint16_t rgb = (pixels[x] << 8) | (pixels[x] >> 8);
@@ -220,6 +259,34 @@ void PutSettingsMenu(uint16_t* pixels, int row, const SettingsMenu& menu) {
                   23, Color565(14, 28, 44));
     PutMenuLabel(pixels, row, kMenuCenter - kSettingsTitle.width / 2, kMenuY + 13,
                  kSettingsTitle, kMenuText);
+    if (menu.phase == SettingsPhase::Confirm) {
+        const bool reset = menu.item == SettingsItem::Factory;
+        PutNetworkText(pixels, row, kMenuCenter, kMenuY + 74,
+                       reset ? U"恢复出厂设置" : U"远程对讲已恢复", kMenuText);
+        if (reset) {
+            PutNetworkText(pixels, row, kMenuCenter, kMenuY + 104, U"将清除 Wi-Fi 和本机设置", kMenuMuted);
+        }
+        PutNetworkText(pixels, row, kMenuCenter - 56, kMenuY + 166,
+                       reset ? U"取消" : U"留在近距", menu.confirmed ? kMenuMuted : kMenuAccent);
+        PutNetworkText(pixels, row, kMenuCenter + 56, kMenuY + 166,
+                       reset ? U"确认" : U"切换", menu.confirmed ? kMenuAccent : kMenuMuted);
+        if (menu.save_failed) {
+            PutMenuLabel(pixels, row, kMenuCenter - kSaveFailedHint.width / 2,
+                         kMenuY + 253, kSaveFailedHint, Color565(255, 141, 121));
+        }
+        return;
+    }
+    if (menu.item >= SettingsItem::Network) {
+        int y = kMenuY + 42;
+        for (int item = static_cast<int>(SettingsItem::Network);
+             item <= static_cast<int>(SettingsItem::Return); ++item, y += 34) {
+            PutNetworkOption(pixels, row, y, static_cast<SettingsItem>(item), menu);
+        }
+        const auto& hint = menu.save_failed ? kSaveFailedHint : kSelectHint;
+        PutMenuLabel(pixels, row, kMenuCenter - hint.width / 2, kMenuY + 253, hint,
+                     menu.save_failed ? Color565(255, 141, 121) : kMenuMuted);
+        return;
+    }
     PutSettingsRow(pixels, row, kMenuY + 42, SettingsItem::Speaker, kSpeakerLabel,
                    menu.levels.speaker, &kPercentUnit, kSpeakerMax, menu);
     PutSettingsRow(pixels, row, kMenuY + 83, SettingsItem::Microphone, kMicrophoneLabel,
@@ -228,12 +295,24 @@ void PutSettingsMenu(uint16_t* pixels, int row, const SettingsMenu& menu) {
                    menu.channels.rf, nullptr, 0, menu);
     PutSettingsRow(pixels, row, kMenuY + 165, SettingsItem::Walkie, kWalkieLabel,
                    menu.channels.walkie, nullptr, 0, menu);
-    PutSettingsRow(pixels, row, kMenuY + 206, SettingsItem::Return, kReturnLabel, 0, nullptr, 0, menu);
+    PutNetworkOption(pixels, row, kMenuY + 206, SettingsItem::Network, menu);
     const auto& hint = menu.save_failed ? kSaveFailedHint :
                        menu.Editing() ? kEditHint :
                        menu.item == SettingsItem::Return ? kReturnHint : kSelectHint;
     const auto hint_color = menu.save_failed ? Color565(255, 141, 121) : kMenuMuted;
     PutMenuLabel(pixels, row, kMenuCenter - hint.width / 2, kMenuY + 253, hint, hint_color);
+}
+
+void PutSetupScreen(uint16_t* pixels, int row, nationwide::SetupView view) {
+    constexpr int kTop = 82;
+    constexpr int kHeight = 238;
+    PutRoundedRow(pixels, row, kMenuX, kTop, kMenuWidth, kHeight, 24, Color565(58, 83, 108));
+    PutRoundedRow(pixels, row, kMenuX + 1, kTop + 1, kMenuWidth - 2, kHeight - 2, 23,
+                  Color565(14, 28, 44));
+    nationwide::DrawSetupLines(view, [&](int index, const char32_t* value) {
+        PutNetworkText(pixels, row, kMenuCenter, kTop + 22 + 35 * index, value,
+                       index == 0 ? kMenuAccent : kMenuText);
+    });
 }
 
 }  // namespace
@@ -380,9 +459,36 @@ esp_err_t WatcherDisplay::Draw(const DisplayState& state) {
             PutBattery(pixels_ + (row - y) * kDisplaySize, row - kBatteryY, state.battery_percent,
                        state.charge);
         }
-        if (state.settings.Open()) {
+        for (int row = std::max(y, kBatteryY);
+             row < std::min(y + rows, kBatteryY + 2 * nationwide::kWifiIconHeight); ++row) {
+            PutWifiSignal(pixels_ + (row - y) * kDisplaySize, row - kBatteryY, state.wifi_signal);
+        }
+        if (state.relay_connected) {
+            constexpr int kRelayY = kBatteryY + 2;
+            for (int row = std::max(y, kRelayY);
+                 row < std::min(y + rows, kRelayY + 2 * nationwide::kRelayIconHeight); ++row) {
+                PutRelayStatus(pixels_ + (row - y) * kDisplaySize, row - kRelayY);
+            }
+        }
+        if (state.setup.status != nationwide::SetupStatus::Idle) {
+            for (int row = y; row < y + rows; ++row) {
+                PutSetupScreen(pixels_ + (row - y) * kDisplaySize, row, state.setup);
+            }
+        } else if (state.settings.Open()) {
             for (int row = y; row < y + rows; ++row) {
                 PutSettingsMenu(pixels_ + (row - y) * kDisplaySize, row, state.settings);
+            }
+        } else if (state.mode != DisplayMode::Sending && state.mode != DisplayMode::Receiving) {
+            const auto* notice = nationwide::ConnectionNotice(state.talk_status, state.peer);
+            if (notice == nullptr && !state.relay_connected && state.mode != DisplayMode::Searching) {
+                notice = state.wifi_configured ? U"近距" : U"近距 · 未配网";
+            }
+            if (notice != nullptr) {
+                for (int row = y; row < y + rows; ++row) {
+                    PutNetworkText(pixels_ + (row - y) * kDisplaySize, row, kDisplaySize / 2, 355, notice,
+                                   state.talk_status == nationwide::TalkStatus::Idle
+                                       ? kMenuMuted : Color565(248, 194, 114));
+                }
             }
         }
         ESP_RETURN_ON_ERROR(WriteBand(y, rows), kTag, "write LCD pixels");

@@ -1,3 +1,6 @@
 dependencies:
   idf: ">=6.1,<7.0"
   espressif/esp_codec_dev: "1.6.2"
+  espressif/mqtt:
+    version: "^1.0.0"
+    require: private

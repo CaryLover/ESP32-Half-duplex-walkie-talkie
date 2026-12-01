@@ -17,7 +17,7 @@ public:
     esp_err_t ReadControls(bool& pressed, ChargeState& charge);
     esp_err_t SetChargeIndicator(ChargeState charge);
     int BatteryPercent();
-    esp_err_t PowerOff();
+    esp_err_t PowerOff(void (*before_power_off)());
     int SetSpeakerVolume(uint8_t volume);
     int SetMicrophoneGain(uint8_t gain);
     int Read(int16_t* samples, int count);

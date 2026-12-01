@@ -1,6 +1,8 @@
 # ESP32 半双工对讲机
 
-给 SenseCAP Watcher 和 FoloToy AI Passport 使用的离线对讲固件。设备通过 2.4 GHz ESP-NOW 直接收发语音，无需连接路由器。支持 **Watcher ↔ Watcher、FoloToy ↔ FoloToy、FoloToy ↔ Watcher** 三种组合。要互通，两台的射频信道和对讲频道都要设成相同值。
+给 SenseCAP Watcher 和 FoloToy AI Passport 使用的半双工对讲固件。设备可通过 2.4 GHz ESP-NOW 直接收发语音，无需连接路由器。离线使用时，两台设备的射频信道和对讲频道都要设成相同值。支持 **Watcher ↔ Watcher、FoloToy ↔ FoloToy、FoloToy ↔ Watcher** 三种组合。
+
+跨网络对讲可使用 [全国对讲 V1](Nationwide/README.md)，通过 EMQX 和 UDP 中继连接两台设备。
 
 ## 对讲界面
 

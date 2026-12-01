@@ -1,0 +1,38 @@
+services:
+  emqx:
+    image: emqx:5.8.8
+    hostname: emqx
+    env_file: ./runtime/emqx.env
+    environment:
+      EMQX_NODE__NAME: emqx@emqx
+    ports:
+      - "${TALKER_MQTT_BIND:-127.0.0.1}:1883:1883/tcp"
+      - "127.0.0.1:18083:18083/tcp"
+    volumes:
+      - ./emqx/base.hocon:/opt/emqx/etc/base.hocon:ro
+      - ./emqx/acl.conf:/opt/emqx/etc/talker-acl.conf:ro
+      - ./runtime/users.csv:/opt/emqx/etc/talker-users.csv:ro
+      - emqx-data:/opt/emqx/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18083/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+  relay:
+    build: ./relay
+    env_file: ./runtime/relay.env
+    environment:
+      TALKER_MQTT_HOST: emqx
+      TALKER_DEVICES: /app/devices.json
+    depends_on:
+      emqx:
+        condition: service_healthy
+    ports:
+      - "${TALKER_UDP_BIND:-127.0.0.1}:40100:40100/udp"
+    volumes:
+      - ./runtime/devices.json:/app/devices.json:ro
+    restart: unless-stopped
+volumes:
+  emqx-data:
