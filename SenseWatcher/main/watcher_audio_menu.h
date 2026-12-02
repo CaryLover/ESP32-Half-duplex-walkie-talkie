@@ -46,7 +46,7 @@ struct RadioSettings {
 };
 
 enum class SettingsPhase : uint8_t { Closed, Select, Edit, Confirm };
-enum class SettingsItem : uint8_t { Speaker, Microphone, Radio, Walkie, Network, Local, Preset, Remote, Factory, Return };
+enum class SettingsItem : uint8_t { Speaker, Microphone, Radio, Walkie, Network, RemoteConfig, TalkMode, Factory, Return };
 
 struct SettingsMenu {
     AudioLevels levels{};
@@ -55,20 +55,23 @@ struct SettingsMenu {
     SettingsItem item = SettingsItem::Speaker;
     bool save_failed = false;
     bool confirmed = false;
+    bool remote_mode = false;
 
     constexpr bool Open() const { return phase != SettingsPhase::Closed; }
     constexpr bool Editing() const { return phase == SettingsPhase::Edit; }
+    constexpr bool EditingTalkMode() const { return Editing() && item == SettingsItem::TalkMode; }
     constexpr uint32_t Pack() const {
         return levels.Pack() | (static_cast<uint32_t>(channels.Pack()) << 16) |
                (static_cast<uint32_t>(item) << 23) | (static_cast<uint32_t>(phase) << 27) |
-               (static_cast<uint32_t>(save_failed) << 29) | (static_cast<uint32_t>(confirmed) << 30);
+               (static_cast<uint32_t>(save_failed) << 29) | (static_cast<uint32_t>(confirmed) << 30) |
+               (static_cast<uint32_t>(remote_mode) << 31);
     }
     static constexpr SettingsMenu Unpack(uint32_t packed) {
         return {AudioLevels::Unpack(static_cast<uint16_t>(packed)),
                 RadioSettings::Unpack((packed >> 16) & 0x7f),
                 static_cast<SettingsPhase>((packed >> 27) & 3),
                 static_cast<SettingsItem>((packed >> 23) & 15),
-                ((packed >> 29) & 1) != 0, ((packed >> 30) & 1) != 0};
+                ((packed >> 29) & 1) != 0, ((packed >> 30) & 1) != 0, ((packed >> 31) & 1) != 0};
     }
     void Turn(int detents) {
         if (detents == 0 || !Open()) {
@@ -99,10 +102,11 @@ struct SettingsMenu {
             channels.walkie = std::clamp(channels.walkie + detents, 1,
                                          static_cast<int>(kMaxWalkieChannel));
             break;
+        case SettingsItem::TalkMode:
+            remote_mode = detents > 0;
+            break;
         case SettingsItem::Network:
-        case SettingsItem::Local:
-        case SettingsItem::Preset:
-        case SettingsItem::Remote:
+        case SettingsItem::RemoteConfig:
         case SettingsItem::Factory:
         case SettingsItem::Return:
             break;

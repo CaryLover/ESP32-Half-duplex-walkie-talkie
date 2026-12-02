@@ -1,0 +1,4 @@
+services:
+  emqx:
+    volumes:
+      - ./runtime/users.csv:/opt/emqx/etc/talker-users.csv:ro

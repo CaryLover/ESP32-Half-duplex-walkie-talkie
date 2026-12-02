@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "arrow_icon.h"
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
@@ -12,6 +13,7 @@
 #include "freertos/task.h"
 #include "passport_board.h"
 #include "network_display.h"
+#include "relay_icon.h"
 #include "wifi_signal_icon.h"
 
 namespace {
@@ -20,6 +22,8 @@ constexpr char kTag[] = "passport_display";
 constexpr int kWidth = 240;
 constexpr int kHeight = 320;
 constexpr int kBandRows = 8;
+constexpr int kActionLeft = 24;
+constexpr int kActionRight = 213;
 constexpr size_t kBandBytes = kWidth * kBandRows * sizeof(uint16_t);
 constexpr auto kBacklightMode = LEDC_LOW_SPEED_MODE;
 constexpr auto kBacklightChannel = LEDC_CHANNEL_0;
@@ -70,15 +74,6 @@ constexpr ModeStyle kModeStyles[] = {
     {kReceiving, kReceiveHint, kBlue, {14, 26, 32, 21, 10}},
 };
 
-constexpr uint16_t Blend565(uint16_t foreground, uint16_t background, unsigned alpha) {
-    const unsigned inverse = 15 - alpha;
-    const unsigned red = ((foreground >> 11) * alpha + (background >> 11) * inverse + 7) / 15;
-    const unsigned green = (((foreground >> 5) & 63) * alpha +
-                            ((background >> 5) & 63) * inverse + 7) / 15;
-    const unsigned blue = ((foreground & 31) * alpha + (background & 31) * inverse + 7) / 15;
-    return (red << 11) | (green << 5) | blue;
-}
-
 struct Band {
     uint16_t* pixels;
     int top;
@@ -95,6 +90,13 @@ struct Band {
         }
     }
 
+    void BlendPixel(int x, int row, uint16_t color, unsigned alpha) const {
+        if (x < 0 || x >= kWidth) return;
+        auto& pixel = pixels[(row - top) * kWidth + x];
+        pixel = __builtin_bswap16(alpha == 15 ? color
+            : nationwide::Blend565(color, __builtin_bswap16(pixel), alpha));
+    }
+
     void Text(const Mask& mask, int x, int y, uint16_t color, uint16_t background) const {
         for (int row = std::max(y, top); row < std::min(top + kBandRows, y + mask.height); ++row) {
             const auto offset = (row - y) * mask.width;
@@ -104,7 +106,7 @@ struct Band {
                 const unsigned alpha = index % 2 == 0 ? pair >> 4 : pair & 15;
                 if (alpha != 0) {
                     pixels[(row - top) * kWidth + col] =
-                        __builtin_bswap16(Blend565(color, background, alpha));
+                        __builtin_bswap16(nationwide::Blend565(color, background, alpha));
                 }
             }
         }
@@ -168,7 +170,19 @@ void DrawBattery(const Band& band, const DisplayState& state) {
     }
 }
 
-void NetworkText(const Band& band, const char32_t* text, int center, int top, uint16_t color);
+void NetworkTextLeft(const Band& band, const char32_t* text, int start, int right, int top, uint16_t color) {
+    for (int row = std::max(top, band.top);
+         row < std::min(top + nationwide::kNetworkTextHeight, band.top + kBandRows); ++row) {
+        nationwide::DrawNetworkTextRow(text, start, row - top, [&](int x, unsigned alpha) {
+            band.BlendPixel(x, row, color, alpha);
+        }, right);
+    }
+}
+
+void NetworkText(const Band& band, const char32_t* text, int center, int top, uint16_t color) {
+    const int width = std::min(nationwide::NetworkTextWidth(text), 216);
+    NetworkTextLeft(band, text, center - width / 2, center - width / 2 + width, top, color);
+}
 
 void DrawHome(const Band& band, const DisplayState& state) {
     const auto& style = kModeStyles[static_cast<unsigned>(state.mode)];
@@ -177,10 +191,20 @@ void DrawHome(const Band& band, const DisplayState& state) {
     for (int i = 0; i < 5; ++i) {
         band.Rect(99 + i * 9, 104 - style.bars[i] / 2, 5, style.bars[i], style.color);
     }
-    band.Center(style.label, 120, 149, style.color, kCard);
-    const auto* notice = nationwide::ConnectionNotice(state.talk_status, state.peer);
-    if (notice != nullptr && state.mode != DisplayMode::Sending && state.mode != DisplayMode::Receiving) {
-        NetworkText(band, notice, 120, 175, state.talk_status == nationwide::TalkStatus::Idle ? kMuted : kAmber);
+    if (state.mode == DisplayMode::Idle) {
+        constexpr int kGap = 10;
+        const auto& range = state.relay_connected ? kHomeFar : kHomeNear;
+        const auto range_color = state.relay_connected ? kGreen : kRed;
+        const int title_x = (kWidth - style.label.width - kGap - range.width) / 2;
+        band.Text(style.label, title_x, 149 - style.label.height / 2, style.color, kCard);
+        band.Text(range, title_x + style.label.width + kGap, 149 - range.height / 2, range_color, kCard);
+    } else {
+        band.Center(style.label, 120, 149, style.color, kCard);
+    }
+    const auto* notice = FindHomeNoticeMask(nationwide::ConnectionNotice(state.talk_status, state.peer));
+    if (notice && state.mode != DisplayMode::Sending && state.mode != DisplayMode::Receiving) {
+        const auto color = state.talk_status == nationwide::TalkStatus::Idle ? kMuted : kAmber;
+        band.Center(*notice, 120, 182, color, kCard);
     } else {
         band.Center(style.hint, 120, 182, kMuted, kCard);
     }
@@ -205,42 +229,77 @@ struct SettingRow {
     const Mask* unit = nullptr;
 };
 
-void NetworkText(const Band& band, const char32_t* text, int center, int top, uint16_t color) {
-    const int start = center - nationwide::NetworkTextWidth(text) / 2;
-    for (int row = std::max(top, band.top);
-         row < std::min(top + nationwide::kNetworkTextHeight, band.top + kBandRows); ++row) {
-        nationwide::DrawNetworkTextRow(text, start, row - top, [&](int x) {
-            band.Rect(x, row, 1, 1, color);
-        });
+void DrawMenuText(const Band& band, const char32_t* text, int center, int y, uint16_t color,
+                  uint16_t background = kBackground) {
+    const auto* mask = nationwide::FindMenuCaption(kMenuCaptions, text);
+    if (mask && mask->width <= 216) {
+        band.Center(*mask, center, y, color, background);
+    } else {
+        NetworkText(band, text, center, y - nationwide::kNetworkTextHeight / 2, color);
     }
 }
 
-void DrawNetworkOption(const Band& band, const SettingsMenu& menu, SettingsItem item, int y) {
-    const bool selected = menu.item == item;
-    band.Rect(12, y, 216, 30, kCard);
-    if (selected) band.Rect(12, y, 3, 30, kGreen);
-    NetworkText(band, nationwide::NetworkSettingLabel(item), 120, y + 7, selected ? kGreen : kText);
+void DrawActionRow(const Band& band, int y, const char32_t* label, const char32_t* value,
+                   bool selected, bool editing = false,
+                   const char* address = nullptr, int address_offset = 0) {
+    const auto highlight = editing ? kAmber : kGreen;
+    const auto color = selected ? highlight : kText;
+    band.Rect(12, y, 216, 35, kCard);
+    if (selected) band.Rect(12, y, 3, 35, highlight);
+    constexpr int kRowHeight = 35;
+    constexpr int kTextTop = (kRowHeight - nationwide::kNetworkTextHeight) / 2;
+    const bool arrow = std::u32string_view(value) == nationwide::kMenuArrow;
+    const auto& arrow_mask = nationwide::kPassportArrow;
+    const auto* caption = nationwide::FindMenuCaption(kMenuCaptions, label);
+    const auto* value_caption = nationwide::FindMenuCaption(kMenuCaptions, value);
+    const int label_width = caption ? caption->width : nationwide::NetworkTextWidth(label);
+    const int value_width = address ? nationwide::NetworkTextWidth(address) : arrow ? arrow_mask.width
+        : value_caption ? value_caption->width : nationwide::NetworkTextWidth(value);
+    const int available = nationwide::ActionValueWidth(kActionRight - kActionLeft, label_width);
+    const int width = std::min(available, value_width);
+    const int split = kActionRight - width;
+    const int label_right = width ? split - nationwide::kActionGap : kActionRight;
+    if (caption && kActionLeft + caption->width <= label_right) {
+        band.Text(*caption, kActionLeft, y + (kRowHeight - caption->height) / 2, color, kCard);
+    } else {
+        NetworkTextLeft(band, label, kActionLeft, label_right, y + kTextTop, color);
+    }
+    if (address) {
+        const int top = y + kTextTop;
+        for (int row = std::max(top, band.top);
+             row < std::min(top + nationwide::kNetworkTextHeight, band.top + kBandRows); ++row) {
+            nationwide::DrawAddressRow(address, split, kActionRight, row - top, address_offset,
+                [&](int x, unsigned alpha) { band.BlendPixel(x, row, color, alpha); });
+        }
+    } else if (arrow) {
+        band.Text({arrow_mask.width, arrow_mask.height, arrow_mask.data}, split,
+                  y + (kRowHeight - arrow_mask.height) / 2, color, kCard);
+    } else if (value_caption && width == value_width) {
+        band.Text(*value_caption, split, y + (kRowHeight - value_caption->height) / 2, color, kCard);
+    } else {
+        NetworkTextLeft(band, value, split, kActionRight, y + kTextTop, color);
+    }
 }
 
-void DrawSettings(const Band& band, const SettingsMenu& menu) {
+void DrawNetworkMenu(const Band& band, const nationwide::NetworkMenuView& menu) {
+    DrawMenuText(band, menu.title, 120, 67, menu.error ? kRed : kText);
+    for (int i = 0; i < menu.count; ++i) {
+        const auto& row = menu.rows[i];
+        DrawActionRow(band, 81 + i * 38, row.label, row.value, row.selected, false,
+                      i == menu.address_row ? menu.address : nullptr, menu.address_offset);
+    }
+    DrawMenuText(band, menu.hint, 120, 282, menu.error ? kRed : kMuted);
+}
+
+void DrawSettings(const Band& band, const SettingsMenu& menu, bool relay_connected) {
     if (menu.phase == SettingsPhase::Confirm) {
         const bool reset = menu.item == SettingsItem::Factory;
         band.Rect(12, 85, 216, 140, kCard);
-        NetworkText(band, reset ? U"恢复出厂设置" : U"远程对讲已恢复", 120, 104, kText);
-        if (reset) NetworkText(band, U"将清除 Wi-Fi 和本机设置", 120, 132, kMuted);
-        NetworkText(band, reset ? U"取消" : U"留在近距", 65, 184, menu.confirmed ? kMuted : kGreen);
-        NetworkText(band, reset ? U"确认" : U"切换", 175, 184, menu.confirmed ? kAmber : kMuted);
+        DrawMenuText(band, reset ? U"恢复出厂设置" : U"远程对讲已恢复", 120, 112, kText, kCard);
+        if (reset) DrawMenuText(band, U"将清除 Wi-Fi 和本机设置", 120, 140, kMuted, kCard);
+        DrawMenuText(band, reset ? U"取消" : U"留在近距", 65, 192, menu.confirmed ? kMuted : kGreen, kCard);
+        DrawMenuText(band, reset ? U"确认" : U"切换", 175, 192, menu.confirmed ? kAmber : kMuted, kCard);
         if (menu.save_failed) band.Center(kSaveError, 120, 259, kRed, kBackground);
-        return;
-    }
-    if (menu.item >= SettingsItem::Network) {
-        int y = 60;
-        for (int item = static_cast<int>(SettingsItem::Network);
-             item <= static_cast<int>(SettingsItem::Return); ++item, y += 34) {
-            DrawNetworkOption(band, menu, static_cast<SettingsItem>(item), y);
-        }
-        band.Center(menu.save_failed ? kSaveError : kSelect, 120, 282,
-                    menu.save_failed ? kRed : kMuted, kBackground);
         return;
     }
     const SettingRow rows[] = {
@@ -250,7 +309,17 @@ void DrawSettings(const Band& band, const SettingsMenu& menu) {
         {SettingsItem::Walkie, kWalkie, menu.channels.walkie},
     };
     int y = 62;
-    for (const auto& row : rows) {
+    const int first = nationwide::SettingsFirstRow(menu.item);
+    for (int index = first; index < first + 5 && index <= static_cast<int>(SettingsItem::Return); ++index, y += 41) {
+        const auto item = static_cast<SettingsItem>(index);
+        if (item >= SettingsItem::Network) {
+            const bool mode_row = item == SettingsItem::TalkMode;
+            const auto* value = mode_row ? nationwide::TalkModeLabel(menu, relay_connected) : nationwide::kMenuArrow;
+            DrawActionRow(band, y, nationwide::NetworkSettingLabel(item), value,
+                          menu.item == item, mode_row && menu.EditingTalkMode());
+            continue;
+        }
+        const auto& row = rows[index];
         const bool selected = row.item == menu.item;
         const auto highlight = menu.Editing() ? kAmber : kGreen;
         const auto title_color = selected ? highlight : kText;
@@ -259,13 +328,7 @@ void DrawSettings(const Band& band, const SettingsMenu& menu) {
             band.Rect(12, y, 3, 35, highlight);
         }
         band.Text(row.label, 24, y + (35 - row.label.height) / 2, title_color, kCard);
-        if (row.item == SettingsItem::Return) {
-            band.Rect(203, y + 16, 10, 2, title_color);
-            for (int step = 0; step < 4; ++step) {
-                band.Rect(203 + step, y + 16 - step, 2, 2, title_color);
-                band.Rect(203 + step, y + 16 + step, 2, 2, title_color);
-            }
-        } else if (row.item == SettingsItem::Radio && row.value == kAutoRadio) {
+        if (row.item == SettingsItem::Radio && row.value == kAutoRadio) {
             band.Text(kAuto, 213 - kAuto.width, y + (35 - kAuto.height) / 2, title_color, kCard);
         } else if (row.item == SettingsItem::Radio || row.item == SettingsItem::Walkie) {
             band.Channel(row.value, 213 - Band::kChannelWidth, y + 8, title_color, kCard);
@@ -277,10 +340,12 @@ void DrawSettings(const Band& band, const SettingsMenu& menu) {
                 band.Text(*row.unit, value_end, y + 8, title_color, kCard);
             }
         }
-        y += 41;
     }
-    DrawNetworkOption(band, menu, SettingsItem::Network, y);
-    if (menu.save_failed) {
+    if (menu.EditingTalkMode() && !menu.save_failed) {
+        DrawMenuText(band, U"上下调整 · OK 确认", 120, 282, kMuted);
+    } else if (menu.EditingTalkMode() && menu.remote_mode) {
+        DrawMenuText(band, U"远距不可用，请检查配置", 120, 282, kRed);
+    } else if (menu.save_failed) {
         band.Center(kSaveError, 120, 282, kRed, kBackground);
     } else {
         band.Center(menu.Editing() ? kEdit : kSelect, 120, 282, kMuted, kBackground);
@@ -297,33 +362,33 @@ void DrawBand(const Band& band, const DisplayState& state) {
         for (int y = 0; y < nationwide::kRelayIconHeight; ++y) {
             for (int x = 0; x < nationwide::kRelayIconWidth; ++x) {
                 if (nationwide::kRelayIconRows[y] & (uint32_t{1} << x)) {
-                    band.Rect(137 + x, 19 + y, 1, 1, kGreen);
+                    band.Rect(144 + x, 15 + y, 1, 1, Color(0x1afa29));
                 }
             }
         }
     }
-    if (state.wifi_signal != 0) {
-        for (int y = 0; y < nationwide::kWifiIconHeight; ++y) {
-            for (int x = 0; x < nationwide::kWifiIconWidth; ++x) {
-                const auto level = nationwide::WifiIconPixel(x, y);
+    if (state.wifi_connected) {
+        constexpr int kWifiWidth = 23;
+        constexpr int kWifiHeight = 19;
+        for (int y = 0; y < kWifiHeight; ++y) {
+            for (int x = 0; x < kWifiWidth; ++x) {
+                const auto level = nationwide::WifiIconPixel(x * nationwide::kWifiIconWidth / kWifiWidth,
+                                                           y * nationwide::kWifiIconHeight / kWifiHeight);
                 if (level != 0) {
-                    band.Rect(175 + x, 18 + y, 1, 1, level <= state.wifi_signal ? kBlue : kRule);
+                    band.Rect(169 + x, 15 + y, 1, 1, level <= state.wifi_signal ? kBlue : kRule);
                 }
             }
         }
     }
     band.Rect(12, 50, 216, 1, kRule);
-    if (state.setup.status != nationwide::SetupStatus::Idle) {
-        band.Rect(12, 68, 216, 218, kCard);
-        nationwide::DrawSetupLines(state.setup, [&](int line, const char32_t* value) {
-            NetworkText(band, value, 120, 85 + 34 * line, line == 0 ? kGreen : kText);
-        });
+    if (state.network.title != nullptr) {
+        DrawNetworkMenu(band, state.network);
     } else if (settings_open) {
-        DrawSettings(band, state.settings);
+        DrawSettings(band, state.settings, state.relay_connected);
     } else {
         DrawHome(band, state);
-        if (!state.relay_connected && state.mode != DisplayMode::Searching) {
-            NetworkText(band, state.wifi_configured ? U"近距" : U"近距 · 未配网", 120, 299, kMuted);
+        if (state.mode == DisplayMode::Idle && !state.relay_connected && !state.wifi_configured) {
+            band.Center(kHomeNoWifi, 120, 307, kMuted, kBackground);
         }
     }
 }
@@ -370,6 +435,10 @@ esp_err_t InitPanel(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel) 
 }
 
 }  // namespace
+
+void PassportDisplay::AnimateAddress(nationwide::NetworkMenuView& menu, TickType_t now) {
+    nationwide::UpdateAddressScroll(menu, now, kActionRight - kActionLeft, kMenuCaptions);
+}
 
 PassportDisplay::~PassportDisplay() {
     if (backlight_ready_) {

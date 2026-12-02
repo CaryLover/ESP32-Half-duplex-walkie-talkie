@@ -7,7 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "watcher_audio_menu.h"
-#include "wifi_setup.h"
+#include "network_menu.h"
 
 enum class ChargeState : uint8_t;
 namespace nationwide {
@@ -24,9 +24,10 @@ struct DisplayState {
     SettingsMenu settings;
     ChargeState charge;
     uint8_t wifi_signal;
+    bool wifi_connected;
     bool relay_connected;
     bool wifi_configured;
-    nationwide::SetupView setup;
+    nationwide::NetworkMenuView network;
     nationwide::PeerStatus peer;
     nationwide::TalkStatus talk_status;
 
@@ -34,8 +35,10 @@ struct DisplayState {
         return mode == other.mode && logical_channel == other.logical_channel &&
                radio_channel == other.radio_channel && battery_percent == other.battery_percent &&
                settings.Pack() == other.settings.Pack() && charge == other.charge &&
-               wifi_signal == other.wifi_signal && relay_connected == other.relay_connected &&
-               wifi_configured == other.wifi_configured && setup == other.setup &&
+               wifi_signal == other.wifi_signal && wifi_connected == other.wifi_connected &&
+               relay_connected == other.relay_connected &&
+               wifi_configured == other.wifi_configured && network.revision == other.network.revision &&
+               network.address_offset == other.network.address_offset &&
                peer == other.peer && talk_status == other.talk_status;
     }
 };
@@ -51,6 +54,7 @@ public:
     esp_err_t StartBacklight();
     esp_err_t SetBacklight(bool enabled);
     esp_err_t Draw(const DisplayState& state);
+    static void AnimateAddress(nationwide::NetworkMenuView& menu, TickType_t now);
 
 private:
     esp_lcd_panel_io_handle_t io_ = nullptr;

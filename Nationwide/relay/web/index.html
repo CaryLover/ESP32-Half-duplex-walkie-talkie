@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>全国对讲 · 管理台</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="radio-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <div><strong>全国对讲</strong><span>设备管理台</span></div>
+      </div>
+      <div id="account" class="account" hidden>
+        <span id="session-user"></span>
+        <button id="change-password" class="button quiet" type="button">修改密码</button>
+        <button id="logout" class="button quiet" type="button">退出登录</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="login" class="login-view" hidden>
+    <section class="login-card" aria-labelledby="login-title">
+      <h1 id="login-title">管理员登录</h1>
+      <p>登录后管理对讲设备、群组与 MQTT 账号。</p>
+      <form id="login-form" method="post">
+        <label>用户名<input name="user" autocomplete="username" required maxlength="32" autofocus></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" maxlength="512" required></label>
+        <p id="login-error" class="notice error" role="alert" hidden></p>
+        <button type="submit" class="button primary">登录管理台</button>
+      </form>
+    </section>
+  </main>
+
+  <main id="console" class="workspace" hidden>
+    <div class="page-heading">
+      <div><h1>设备与群组</h1><p>管理设备接入、群组分配与通话状态。</p></div>
+      <div class="health"><span id="broker-health" class="badge muted">正在读取状态</span></div>
+    </div>
+
+    <section class="metrics" aria-label="设备概况">
+      <div class="metric"><span>登记设备</span><strong id="device-count">–</strong></div>
+      <div class="metric"><span>MQTT 在线</span><strong id="mqtt-count">–</strong></div>
+      <div class="metric"><span>语音就绪</span><strong id="voice-count">–</strong></div>
+      <div class="metric"><span>群组</span><strong id="group-count">–</strong></div>
+    </section>
+
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section class="panel" aria-label="设备与群组列表">
+      <div class="panel-head">
+        <nav aria-label="管理类别">
+          <button class="tab" id="devices-tab" type="button" aria-pressed="true" aria-controls="devices">设备</button>
+          <button class="tab" id="groups-tab" type="button" aria-pressed="false" aria-controls="groups">群组</button>
+        </nav>
+        <button id="create" class="button primary" type="button">＋ 新增设备</button>
+      </div>
+
+      <div id="devices">
+        <div class="toolbar">
+          <input id="search" type="search" placeholder="搜索设备名称或 ID" aria-label="搜索设备名称或 ID">
+          <select id="group-filter" aria-label="按群组筛选"><option value="">全部群组</option></select>
+        </div>
+        <div class="table-scroll" role="region" tabindex="0" aria-label="设备表">
+          <table>
+            <thead><tr><th scope="col">设备 / ID</th><th scope="col">Client ID</th><th scope="col">MQTT 用户名</th><th scope="col">群组</th><th scope="col">启用状态</th><th scope="col">MQTT 连接</th><th scope="col">语音状态</th><th scope="col">操作</th></tr></thead>
+            <tbody id="device-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="groups" hidden>
+        <div class="table-scroll" role="region" tabindex="0" aria-label="群组表">
+          <table>
+            <thead><tr><th scope="col">群组名称</th><th scope="col">群组 ID</th><th scope="col">设备数</th><th scope="col">操作</th></tr></thead>
+            <tbody id="group-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <footer class="panel-footer">
+        <span id="last-updated" aria-live="off">正在加载</span>
+        <button id="refresh" class="button quiet" type="button">刷新状态</button>
+      </footer>
+    </section>
+  </main>
+
+  <dialog id="password-dialog" aria-labelledby="password-title" aria-describedby="password-detail">
+    <form id="password-form" method="post">
+      <div class="dialog-head"><h2 id="password-title">修改管理员密码</h2></div>
+      <p id="password-detail" class="dialog-detail">新密码至少 6 个字符。保存后，所有登录会话将退出。</p>
+      <label>当前密码<input name="current_password" type="password" autocomplete="current-password" maxlength="512" required autofocus></label>
+      <label>新密码<input name="new_password" type="password" autocomplete="new-password" minlength="6" maxlength="512" required></label>
+      <label>确认新密码<input name="confirm_password" type="password" autocomplete="new-password" minlength="6" maxlength="512" required></label>
+      <p id="password-error" class="notice error" role="alert" hidden></p>
+      <div class="dialog-footer">
+        <button id="cancel-password" type="button" class="button secondary">取消</button>
+        <button id="save-password" type="submit" class="button primary">保存密码</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editor" aria-labelledby="editor-title" aria-describedby="editor-detail">
+    <form id="editor-form" method="post">
+      <div class="dialog-head"><h2 id="editor-title"></h2><button id="close-editor" class="button quiet" type="button" aria-label="关闭">×</button></div>
+      <p id="editor-detail" class="dialog-detail" hidden></p>
+      <label id="field-id"><span id="id-label"></span><input name="id" maxlength="32" pattern="[a-zA-Z0-9_\-]{1,32}" spellcheck="false" required></label>
+      <p id="linked-id" class="hint" hidden>Client ID 与 MQTT 用户名将使用此设备 ID。</p>
+      <label id="field-name">显示名称<input name="name" maxlength="64" required></label>
+      <label id="field-group">所属群组<select name="group_id" required></select></label>
+      <label id="field-password">MQTT 密码<input name="password" type="password" autocomplete="new-password" maxlength="128" required></label>
+      <label id="field-confirm">输入设备 ID 确认<input name="confirm" spellcheck="false" maxlength="32" required></label>
+      <p id="editor-error" class="notice error" role="alert" hidden></p>
+      <div id="device-actions" class="device-actions" hidden></div>
+      <div class="dialog-footer">
+        <button id="cancel-editor" type="button" class="button secondary">取消</button>
+        <button id="save-editor" type="submit" class="button primary"></button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

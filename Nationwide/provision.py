@@ -27,7 +27,7 @@ def main():
     root = Path(__file__).resolve().parent
     runtime = root / "runtime"
     if runtime.exists():
-        parser.error("Configuration already exists. Keep it when adding devices via the Dashboard.")
+        parser.error("Configuration already exists. Keep it when adding devices via the Talker admin console.")
 
     relay_password = secrets.token_urlsafe(24)
     with tempfile.TemporaryDirectory(prefix=".talker-", dir=root) as staging:

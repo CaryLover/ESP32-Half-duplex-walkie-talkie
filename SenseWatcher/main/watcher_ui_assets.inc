@@ -5,6 +5,20 @@ constexpr int kDigitHeight = 30;
 constexpr int kDigitY = 296;
 constexpr int kChannelX = 135;
 constexpr int kRadioX = 243;
+constexpr int kHomeTitleX = 206;
+constexpr int kHomeTitleY = 62;
+constexpr int kHomeTitleHalfWidth = 33;
+constexpr int kHomeIdleY = 224;
+constexpr int kHomeRangeX = 252;
+constexpr int kHomeHintX = 206;
+constexpr int kHomeHintY = 357;
+constexpr int kHomeHintClearX = 115;
+constexpr int kHomeHintClearWidth = 182;
+constexpr int kHomeHintClearTop = 346;
+constexpr int kHomeHintClearBottom = 369;
+constexpr int kHomeWifiHintY = 379;
+constexpr uint16_t kHomeBackground = 0xa408;
+constexpr uint16_t kHomeIdleColor = 0x3777;
 constexpr PixelRun kSearching[] = {
     {608, 0x4200}, {20, 0x4100}, {380, 0x4200}, {5, 0x4100}, {6, 0x2100}, {1, 0x4100}, {20, 0x6208}, {7, 0x2100},
     {5, 0x4100}, {360, 0x4200}, {3, 0x4100}, {4, 0x2100}, {1, 0x4100}, {3, 0x6208}, {1, 0x4200}, {1, 0xa410},

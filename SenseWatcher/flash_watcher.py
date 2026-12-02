@@ -31,7 +31,7 @@ def esptool(command, *args, port=None, rom=False, baud=460800, capture=False):
     options = [
         sys.executable, "-m", "esptool", "--chip", "esp32s3",
     ]
-    if port:
+    if port is not None:
         options.extend(["--port", port, "--baud", str(baud), "--connect-attempts", "2"])
     if rom:
         options.append("--no-stub")
@@ -139,7 +139,13 @@ def rebuild_application(stage):
     return build_project / "build" / "watcher_walkie.bin"
 
 
-def main(build_image=None, *, port=PORT):
+def main(build_image=None, *, port=PORT, rebuild=None):
+    port = port.strip()
+    if not port:
+        raise ValueError("Specify the Watcher programming port, for example --port COM14.")
+    if rebuild is not None:
+        build_image = rebuild_application(rebuild)
+
     project = Path(__file__).resolve().parent
     image = build_image if build_image is not None else project / "watcher_walkie.bin"
     firmware = image.read_bytes()
@@ -191,7 +197,12 @@ def main(build_image=None, *, port=PORT):
     else:
         print("The verified application is already present in the selected slot.")
 
-    if check_startup(port):
+    try:
+        started = check_startup(port)
+    except serial.SerialException as error:
+        print(f"Application verified. Could not check startup logs on {port}: {error}", file=sys.stderr)
+        return
+    if started:
         print("Watcher application is running.")
     else:
         print(f"No Watcher application status line was seen on {port} after reset.")
@@ -208,6 +219,6 @@ if __name__ == "__main__":
                         help="Build the current source in an existing ASCII-path copy, then flash")
     args = parser.parse_args()
     try:
-        main(rebuild_application(args.rebuild) if args.rebuild is not None else args.image, port=args.port)
+        main(args.image, port=args.port, rebuild=args.rebuild)
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(str(error))

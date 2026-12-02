@@ -11,7 +11,7 @@ services:
     volumes:
       - ./emqx/base.hocon:/opt/emqx/etc/base.hocon:ro
       - ./emqx/acl.conf:/opt/emqx/etc/talker-acl.conf:ro
-      - ./runtime/users.csv:/opt/emqx/etc/talker-users.csv:ro
+      - ./emqx/empty-users.csv:/opt/emqx/etc/talker-users.csv:ro
       - emqx-data:/opt/emqx/data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18083/status"]
@@ -26,6 +26,7 @@ services:
     environment:
       TALKER_MQTT_HOST: emqx
       TALKER_DEVICES: /app/devices.json
+      TALKER_DB: /state/devices.sqlite3
     depends_on:
       emqx:
         condition: service_healthy
@@ -33,6 +34,30 @@ services:
       - "${TALKER_UDP_BIND:-127.0.0.1}:40100:40100/udp"
     volumes:
       - ./runtime/devices.json:/app/devices.json:ro
+      - ./runtime/state:/state
+    restart: unless-stopped
+  admin:
+    profiles: [admin]
+    build: ./relay
+    command: ["python", "-u", "admin.py"]
+    env_file:
+      - path: ./runtime/admin.env
+        required: false
+    environment:
+      TALKER_ADMIN_BIND: 0.0.0.0
+      TALKER_EMQX_API: http://emqx:18083
+      TALKER_DEVICES: /app/devices.json
+      TALKER_DB: /state/devices.sqlite3
+    depends_on:
+      emqx:
+        condition: service_healthy
+      relay:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${TALKER_ADMIN_LOCAL_PORT:-18084}:18084/tcp"
+    volumes:
+      - ./runtime/devices.json:/app/devices.json:ro
+      - ./runtime/state:/state
     restart: unless-stopped
 volumes:
   emqx-data:

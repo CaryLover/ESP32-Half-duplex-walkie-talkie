@@ -125,6 +125,21 @@ class Relay:
         self.floors.clear()
         self.tails.clear()
 
+    def update_devices(self, devices: dict[str, str], changed: set[str], now: float) -> None:
+        ended = []
+        for device in changed:
+            session = self.sessions.get(device)
+            if session is None:
+                continue
+            floor = self.floors.get(session.room)
+            if floor is not None and floor.owner == device:
+                ended.append((session.room, floor))
+            self.remove(device)
+        self.devices = devices
+        for room, floor in ended:
+            self.notify(room, floor.owner, Control.END,
+                        NUMBERS.pack(floor.talk_id, self.last_frame(floor)), now)
+
     def remove(self, device: str) -> None:
         session = self.sessions.pop(device)
         del self.owners[session.token]

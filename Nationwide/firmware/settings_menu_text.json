@@ -1,0 +1,51 @@
+{
+  "labels": {
+    "WifiSetup": "WIFI设置",
+    "RemoteConfig": "远程对讲",
+    "TalkMode": "对讲模式",
+    "NearMode": "近距",
+    "FarMode": "远距",
+    "FactoryReset": "恢复出厂设置",
+    "Back": "返回",
+    "RelayAddress": "中继地址",
+    "Dns": "DNS",
+    "RegistrationPort": "注册端口",
+    "VoicePort": "语音端口",
+    "Username": "用户名",
+    "Password": "密码",
+    "PhoneSetup": "手机配置",
+    "ConnectPhone": "热点",
+    "HotspotPassword": "热点密码",
+    "OpenBrowser": "浏览器打开",
+    "StartingHotspot": "正在开启热点",
+    "PortalRetry": "连接失败，请重试",
+    "Cancel": "取消",
+    "Connecting": "正在连接 Wi-Fi",
+    "WifiFailed": "配网失败或超时",
+    "Saved": "已保存",
+    "RemoteRestored": "远程对讲已恢复",
+    "StayLocal": "留在近距",
+    "Confirm": "确认",
+    "Switch": "切换",
+    "Unset": "未设置"
+  },
+  "home_notices": {
+    "PeerOnline": "对方在线",
+    "PeerUnavailable": "对方未就绪",
+    "TalkBusy": "对讲忙",
+    "TalkTimeout": "申请超时",
+    "TalkInterrupted": "通话中断",
+    "RelayUnavailable": "远程不可用"
+  },
+  "hints": {
+    "PassportModeConfirm": "上下调整 · OK 确认",
+    "WatcherModeConfirm": "滚动调整 · 按下确认",
+    "ModeUnavailable": "远距不可用，请检查配置",
+    "OpenPhoneSetup": "短按打开手机配置",
+    "CancelPortal": "短按取消",
+    "PortalFailed": "暂时无法开启热点",
+    "ShortBack": "短按返回",
+    "Restarting": "设备即将重启",
+    "ClearSettings": "将清除 Wi-Fi 和本机设置"
+  }
+}

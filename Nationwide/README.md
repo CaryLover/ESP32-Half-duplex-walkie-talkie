@@ -6,15 +6,19 @@ AI Passport 和 SenseCAP Watcher 可以连接同一个公网中继。EMQX 通过
 
 ## 启动服务器
 
-在 Linux 服务器上安装 Docker、Docker Compose 和 Python 3。把仓库中的 `Nationwide` 目录放到服务器，然后在该目录运行：
+在 Linux 服务器上安装 Docker、Docker Compose 2.24 或更新版和 Python 3。把仓库中的 `Nationwide` 目录放到服务器。全新实例首次运行以下命令。
 
 ```sh
 python3 provision.py passport01:home watcher01:home
+sudo install -d -m 0700 -o 65534 -g 65534 runtime/state
+docker compose -f compose.yaml -f compose.bootstrap.yaml up -d --wait emqx
 docker compose up -d --build
 docker compose logs -f emqx relay
 ```
 
-`runtime/users.csv` 有两台设备的 MQTT 用户名和随机密码。保管 `runtime` 目录。EMQX 首次启动从 CSV 导入账号，运行后可通过 Dashboard 管理账号。新增设备还需在 `runtime/devices.json` 中设置所属组，再重启中继以加载。
+`runtime/users.csv` 有初始设备的 MQTT 用户名和随机密码，请妥善保管。`compose.bootstrap.yaml` 仅用于初始化空的 EMQX 数据卷。常规启动使用空 CSV，避免已停用或删除的初始账号在 EMQX 重启时重新导入。设备和 MQTT 账号分别保存在 `runtime/state/devices.sqlite3` 和 `emqx-data` 卷中。
+
+升级现有实例时保留 `runtime`、Compose 项目名、EMQX 节点名与数据卷，先备份并确认 Dashboard 中能查看原设备及 `_relay` 账号。创建 `runtime/state` 后执行常规 `docker compose up -d --build`。这次升级会重建中继和 EMQX 容器，设备会短暂重连。中继首次启动时会事务性导入 `runtime/devices.json`。导入成功后的重启不会覆盖管理台改动。运行中的新增、停用及切组由中继在下一轮配置更新中读取，通常在 0.5 秒内生效。已在网络中传输的旧语音包仍可能到达。
 
 Compose 等待 EMQX 的本机状态接口通过健康检查后再启动中继。中继在 MQTT 已连接但上行订阅尚未成功时每秒重试，避免 EMQX 初次启动或重启时授权规则尚未就绪导致语音链路一直不可用。
 
@@ -27,6 +31,31 @@ TALKER_UDP_BIND=0.0.0.0
 
 Dashboard 保持绑定本机 `18083/tcp`。可通过 SSH 转发访问，查看两台设备的 MQTT 连接和账号。MQTT 用户名、密码、UDP 会话令牌与语音都在网络上明文传输，此版本适合受控联调。
 
+## 设备与群组管理台
+
+1. 在 EMQX Dashboard 的「系统 → API 密钥」中创建管理 API 密钥，并保留密钥和 Secret。管理台使用此密钥管理内置认证用户和 MQTT 连接。设备日常管理应从管理台发起，避免只更新 EMQX 一侧。
+2. 运行 `python3 relay/admin.py --hash-password`，设置 6 至 256 个字符的初始密码。把输出的 `TALKER_ADMIN_PASSWORD_HASH` 一整行（含单引号）写到权限为 `0600` 的 `runtime/admin.env`。同一文件另写入 `TALKER_ADMIN_USER=admin`（可自定）、`TALKER_EMQX_KEY` 和 `TALKER_EMQX_SECRET`。
+3. 运行 `docker compose --profile admin up -d --build`。默认通过 SSH 转发访问。在客户端执行 `ssh -N -L 18084:127.0.0.1:18084 china-vps`，浏览器打开 [本机管理台](http://127.0.0.1:18084/) 并使用第 2 步设置的密码登录。
+
+登录后，点击右上角的「修改密码」，输入当前密码及两次新密码。保存后，请使用新密码重新登录。管理台将密码哈希保存在 SQLite 中，重启后继续使用新密码。数据库有该管理员的密码哈希时，会优先使用它登录。
+
+### 用 Nginx 开放公网 18084
+
+以下示例使用 `mqtt.liqihr.com`。先确认所用域名指向 VPS，且 VPS 上有该域名的有效 TLS 证书。更换域名时，`runtime/admin.env`、Nginx 的 `server_name` 和证书须使用同一域名。
+
+1. 在现有 `.env` 里添加或更新 `TALKER_ADMIN_LOCAL_PORT=18085`。在现有 `runtime/admin.env` 里添加或更新 `TALKER_ADMIN_PUBLIC_HOST=mqtt.liqihr.com`。
+2. 在部署目录执行 `docker compose --profile admin up -d --build --no-deps admin`，将管理台后端映射到本机 `127.0.0.1:18085`。
+3. 检查 [Nginx 配置](deploy/nginx-admin.conf) 的证书路径，将文件安装到 Nginx 读取的 `conf.d` 目录后执行 `sudo nginx -t && sudo systemctl reload nginx`。
+4. 在云防火墙或安全组和已启用的系统防火墙中放通入站 `18084/tcp`，再用外网浏览器访问 [HTTPS 管理台](https://mqtt.liqihr.com:18084/)。如需继续用 SSH 转发，目标端口改为 `18085`。
+
+先创建群组，再登记设备。同一条记录的设备 ID、Client ID 和 MQTT 用户名相同。「MQTT 连接」来自 EMQX，「语音状态」来自中继的房间会话及 UDP 探活。停用会移除账号并断开 MQTT，重新启用时需输入一个 MQTT 密码。密码重置后，把新密码写入设备接入配置。审核记录可用 `docker compose logs admin` 查看。
+
+遇到「待处理」时，打开该设备的「处理」按钮查看原因并重试。若新建或启用请求超时，且 EMQX 现在已存在同名账号，管理台将保留待处理状态。请在 EMQX Dashboard 核对归属。经确认是本次操作产生的账号时，可先在 Dashboard 移除它，再回管理台重试。如果是既有账号，保留该账号并使用其他设备 ID。数据库迁移和日常操作均不会在列表或管理日志中写入密码。
+
+### 备份与回退
+
+定期同时备份 EMQX 数据和 SQLite。运行中的 SQLite 可用在线备份 API 生成一致快照，例如 `sudo python3 -c 'import sqlite3; s=sqlite3.connect("runtime/state/devices.sqlite3"); d=sqlite3.connect("runtime/devices.backup.sqlite3"); s.backup(d); d.close(); s.close()'`。恢复前停止 `admin` 和 `relay`；用同一个备份 API 将快照复制回 `runtime/state/devices.sqlite3` 并保留 UID/GID `65534` 的访问权限。配套恢复对应的 EMQX 数据卷后再次启动。如果中继升级受阻，可将旧中继接回原 JSON 和现有 EMQX 数据卷。回退前核对 JSON 的设备及分组与当前账号状态。常规启动继续使用空 CSV，防止恢复已停用的旧认证账号。
+
 ## 两台设备的固件
 
 | 设备 | 目标 | 构建环境 | 应用镜像 |
@@ -34,28 +63,33 @@ Dashboard 保持绑定本机 `18083/tcp`。可通过 SSH 转发访问，查看�
 | AI Passport | ESP32-C3 | ESP-IDF 6.1.1 | `build/passport_walkie.bin` |
 | SenseCAP Watcher | ESP32-S3 | ESP-IDF 5.5.3 | `build/watcher_walkie.bin` |
 
-在对应版本的 ESP-IDF 环境中进入 `FoloToy` 或 `SenseWatcher`。在 `Nationwide walkie-talkie` 菜单填写 MQTT 和 UDP 服务器地址，以及各设备自己的 MQTT 账号和密码。两个服务器地址通常填相同的公网 IPv4 或域名。默认端口为 MQTT 1883 和 UDP 40100。首次使用在设备上选择「手机配网」。
+在对应版本的 ESP-IDF 环境中进入 `FoloToy` 或 `SenseWatcher`。首次使用时在设备上设置 Wi-Fi 和远程对讲。`Nationwide walkie-talkie` 构建配置可以提供初始参数，以兼容已有部署。
 
 ```sh
-idf.py -D SDKCONFIG=sdkconfig.nationwide menuconfig
 idf.py -D SDKCONFIG=sdkconfig.nationwide build
 ```
 
-AI Passport 第一次构建需要通过 Espressif Component Registry 下载 ESP-MQTT。使用各自设备目录的烧录脚本，将 `--image` 指向本次构建生成的应用镜像。设备配置和固件含专属 MQTT 凭据，需保存在本机。 [AI Passport 烧录说明](../FoloToy/README.md) · [Watcher 烧录说明](../SenseWatcher/README.md)
+AI Passport 第一次构建需要通过 Espressif Component Registry 下载 ESP-MQTT。使用各自设备目录的烧录脚本，将 `--image` 指向本次构建生成的应用镜像。预填过初始凭据的固件需保存在本机。 [AI Passport 烧录说明](../FoloToy/README.md) · [Watcher 烧录说明](../SenseWatcher/README.md)
 
-## 手机配网和复位
+## 远程对讲、配网与复位
 
-双击对讲键打开设置。FoloToy 用上下键移动，Watcher 用旋钮移动，短按确认。在「手机配网」中，手机连到屏幕上的 `TALKER-xxxxxx` 热点，输入屏幕上的临时密码，再打开 `http://192.168.4.1`。填入家用 2.4 GHz Wi-Fi 或兼容热点的名称和密码。提交后看设备屏幕的结果，切换射频信道可能使手机退出配网页。
+双击对讲键打开设置。FoloToy 用上下键移动，Watcher 转动旋钮移动，短按对讲键选择。选择「WIFI设置」或「远程对讲 → 手机配置」开启热点。
 
-设备取得 IP 后保存新配置。连接失败时会恢复临时热点，原配置保留。配网限时 3 分钟，可用设备按键取消。中继不可达时已验证的 Wi-Fi 仍可保存。固件的可选 Wi-Fi 配置用于迁移，没有保存过 Wi-Fi 设置的设备可用它首次上线。
+手机连接屏幕上的 `TALKER-xxxxxx` 热点，密码固定为 `88888888`。在手机浏览器打开 [http://192.168.4.1](http://192.168.4.1)，在同一页面填写 2.4 GHz Wi-Fi 和远程对讲参数。
+
+中继地址默认 `mqtt.liqihr.com`，DNS 默认 `114.114.114.114`，默认注册端口为 MQTT `1883`，默认语音端口为 UDP `40100`。MQTT 用户名使用管理台为本机登记的账号。页面会填写已保存的非密码字段，Wi-Fi 名称或 MQTT 用户名不变时，密码留空可沿用原值。设备上的「远程对讲」可查看已保存的值，较长的中继地址会横向滚动。
+
+提交后设备关闭热点。修改的 Wi-Fi 取得 IP 后，设备保存设置并重启。Wi-Fi 连接失败时保留原设置，并重新开启同名热点，手机可重新连接后重试。热点在 3 分钟后关闭，也可从设备菜单取消。
 
 「恢复出厂设置」先显示确认界面，默认选择「取消」。确认会清除应用的 Wi-Fi、近距频道和音频设置，随后重启到近距 1／1。设备身份、中继账户、固件和工厂数据保留。复位途中掉电后，系统会在下次开机继续复位。
 
 ## 上线和回退
 
-开机先启用近距 1／1，有保存的 Wi-Fi 时再尝试远程。Wi-Fi 图标表示已连接并取得 IP，按信号强度显示档位。「中继」标识在 MQTT 登记和 UDP 检查通过后显示。对端未就绪时，屏幕会单独提示。中继授予话权后才播放本机开口提示音和发送语音。
+开机先启用近距 1／1，有保存的 Wi-Fi 和中继参数时再尝试远程。Wi-Fi 取得 IP 后显示 Wi-Fi 图标，按信号强度显示档位。Wi-Fi 已连上、正在检查中继时，只显示 Wi-Fi 图标。MQTT 登记和 UDP 检查通过后，才额外显示绿色中继器图标。对端未就绪时，屏幕会单独提示。中继授予话权后才播放本机开口提示音和发送语音。
 
-Wi-Fi、MQTT 应答或 UDP 探活失效后，设备回到近距 1／1。仅一台失联时，另一台可选择「切换近距」。两端在射频覆盖范围内、使用相同的无线信道与对讲频道即可通话。用「调用近距偏好」恢复原有设置，或从无线频道菜单选择自动重新搜台。
+「对讲模式」右侧显示当前生效的近距或远距。选中后短按进入调整，FoloToy 用上下键选择，Watcher 转动旋钮选择，再短按确认。选远距会尝试连接中继，登记和语音探活通过后进入远距。选近距会回到射频信道 1、对讲频道 1，方便两台设备快速对齐。
+
+启动时无 Wi-Fi、远距连接失败，或远距通话中 Wi-Fi、MQTT、UDP 链路失效时，设备使用近距射频 01、对讲 01。两端在射频覆盖范围内、使用相同的射频信道与对讲频道即可通话。
 
 ESP32 使用同一块 2.4 GHz 射频进行 Wi-Fi 和 ESP-NOW。空闲时短暂探测公网，探测成功后回到近距频道并弹出「远程对讲已恢复」。确认会重新检查 MQTT 和 UDP，留在近距则继续等待用户操作。探测期间可能短暂漏听，按下 PTT 会优先退出探测。中断后松键再按，以开始新发言。
 
@@ -90,7 +124,7 @@ UDP 帧头是 `[TK:2][版本:1][类型:1][令牌:16]`。登记包类型 1，后�
 
 ## 模拟对端
 
-在 `Nationwide` 目录执行以下命令。模拟设备应使用单独的 EMQX 账号，并在中继设备表里加入待测组，以免顶掉真机的 MQTT 连接。
+在 `Nationwide` 目录执行以下命令。请先在管理台为模拟设备创建专用账号，并将其加入待测组，以免顶掉真机的 MQTT 连接。
 
 ```sh
 python -m pip install -r relay/requirements.txt
@@ -99,4 +133,4 @@ python simulate.py --host BROKER --device testpeer01 --send tone --receive recei
 
 命令提示输入测试账号密码。内置 `tone` 提供 2 秒固定样音，`--send sample.wav` 接受 16 kHz、16 位单声道 PCM WAV。用任意音频播放器打开 `received.wav` 可回放收听结果。用 `--probe-only` 模拟只探测恢复的设备，用 `--no-udp-echo` 保持 MQTT 登录并模拟 UDP 回程未确认。
 
-运行 `python -m unittest discover -s relay -v` 检查房间、话权、回程、尾帧、新旧固件互通和 32 位帧号。
+运行 `python -m unittest discover -s relay -v` 检查话权、回程、尾帧、新旧协议互通、SQLite 迁移及管理台的认证和 EMQX 失败处理。管理台测试使用模拟 EMQX 响应。

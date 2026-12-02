@@ -29,10 +29,7 @@ namespace nationwide {
 namespace {
 
 constexpr char kTag[] = "Nationwide";
-constexpr char kDeviceId[] = CONFIG_WALKIE_NATIONAL_DEVICE_ID;
-constexpr char kMqttPassword[] = CONFIG_WALKIE_NATIONAL_MQTT_PASSWORD;
-constexpr char kMqttHost[] = CONFIG_WALKIE_NATIONAL_MQTT_HOST;
-constexpr char kUdpHost[] = CONFIG_WALKIE_NATIONAL_UDP_HOST;
+constexpr char kLegacyUdpHost[] = CONFIG_WALKIE_NATIONAL_UDP_HOST;
 
 constexpr TickType_t kPoll = pdMS_TO_TICKS(10);
 constexpr TickType_t kProbeTimeout = pdMS_TO_TICKS(10000);
@@ -89,26 +86,12 @@ void WriteId(uint8_t* bytes, uint32_t id) {
     }
 }
 
-bool ValidDeviceId() {
-    constexpr size_t size = sizeof(kDeviceId) - 1;
-    if (size == 0 || size > 32) {
-        return false;
-    }
-    for (size_t i = 0; i < size; ++i) {
-        const char c = kDeviceId[i];
-        if (!(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
-              ('0' <= c && c <= '9') || c == '_' || c == '-')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Run hostname resolution on the lwIP thread. The link task can still honor
 // the probe deadline or an incoming local PTT while DNS is unanswered.
 struct Lookup {
     enum class State { Idle, Pending, Done, Failed };
-    const char* host;
+    const char* host = nullptr;
+    const ip_addr_t* dns_server = nullptr;
     std::atomic<State> state{State::Idle};
     uint32_t address = 0;
 
@@ -121,6 +104,10 @@ struct Lookup {
 
     static void Begin(void* arg) {
         auto& lookup = *static_cast<Lookup*>(arg);
+        // DHCP may have installed DNS servers while the station connected.
+        for (u8_t slot = 0; slot < DNS_MAX_SERVERS; ++slot) {
+            dns_setserver(slot, slot == 0 ? lookup.dns_server : nullptr);
+        }
         ip_addr_t result{};
         const err_t status = dns_gethostbyname_addrtype(lookup.host, &result, Complete, arg,
                                                          LWIP_DNS_ADDRTYPE_IPV4);
@@ -151,9 +138,14 @@ public:
             return;
         }
 
-        profile_ = LoadWifiProfile();
+        const auto profiles = LoadNetworkProfiles();
+        profile_ = profiles.wifi;
         wifi_configured_.store(profile_.Configured());
-        remote_configured_ = ValidDeviceId() && kMqttHost[0] != '\0' && kUdpHost[0] != '\0';
+        remote_ = profiles.remote;
+        mqtt_address_.host = remote_.host;
+        udp_address_.host = !profiles.remote_saved && kLegacyUdpHost[0] ? kLegacyUdpHost : remote_.host;
+        mqtt_address_.dns_server = udp_address_.dns_server = &dns_server_;
+        remote_configured_ = remote_.Valid() && remote_.password[0] && ipaddr_aton(remote_.dns, &dns_server_);
         if (esp_netif_create_default_wifi_sta() == nullptr ||
             esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, OnWifi, this) != ESP_OK ||
             esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, OnWifi, this) != ESP_OK) {
@@ -161,11 +153,11 @@ public:
             return;
         }
 
-        std::snprintf(up_topic_, sizeof(up_topic_), "talker/v1/%.32s/up", kDeviceId);
-        std::snprintf(down_topic_, sizeof(down_topic_), "talker/v1/%.32s/down", kDeviceId);
+        std::snprintf(up_topic_, sizeof(up_topic_), "talker/v1/%.32s/up", remote_.username);
+        std::snprintf(down_topic_, sizeof(down_topic_), "talker/v1/%.32s/down", remote_.username);
         retry_at_.store(xTaskGetTickCount() + pdMS_TO_TICKS(500));
         enabled_ = xTaskCreate(RunTask, "walkie_wan", 4096, this, 5, nullptr) == pdPASS;
-        ESP_LOGI(kTag, "Route ESP-NOW (%s)", enabled_ ? "phone setup available"
+        ESP_LOGI(kTag, "Route ESP-NOW (%s)", enabled_ ? "device Wi-Fi setup available"
                                                        : "could not start nationwide task");
     }
 
@@ -192,10 +184,10 @@ public:
     }
 
     uint8_t AccessPointChannel() const { return ap_channel_.load(); }
-    uint8_t WifiSignal() const { return has_ip_.load() ? wifi_signal_.load() : 0; }
+    bool WifiConnected() const { return has_ip_.load() && !wifi_failed_.load(); }
+    uint8_t WifiSignal() const { return WifiConnected() ? wifi_signal_.load() : 0; }
     bool RelayConnected() const {
-        return CurrentRoute() == Route::Online && has_ip_.load() &&
-               !wifi_failed_.load() && !mqtt_failed_.load();
+        return CurrentRoute() == Route::Online && WifiConnected() && !mqtt_failed_.load();
     }
     PeerStatus RemotePeerStatus() const {
         if (!RelayConnected() || wire_version_ == kLegacyVersion) return PeerStatus::Unknown;
@@ -225,21 +217,22 @@ public:
         return true;
     }
     bool StartWifiSetup() {
-        if (!enabled_ || setup_.View().status != SetupStatus::Idle) return false;
+        if (!enabled_ || setup_.Status() != SetupStatus::Idle) return false;
         setup_cancelled_.store(false);
         setup_.Show(SetupStatus::Starting);
         setup_requested_.store(true);
         return true;
     }
     void CloseWifiSetup() {
-        const auto status = setup_.View().status;
-        if (status >= SetupStatus::CheckingRelay) {
+        const auto status = setup_.Status();
+        if (status == SetupStatus::Failed) {
             setup_.Show(SetupStatus::Idle);
-        } else if (status != SetupStatus::Idle) {
+        } else if (status != SetupStatus::Idle && status != SetupStatus::Saved) {
             setup_cancelled_.store(true);
         }
     }
-    SetupView WifiSetupView() const { return setup_.View(); }
+    SetupStatus WifiSetupStatus() const { return setup_.Status(); }
+    uint32_t SetupHotspotSuffix() const { return setup_.HotspotSuffix(); }
 
     void SetPress(uint32_t press) {
         if (press != 0) talk_status_.store(TalkStatus::Idle);
@@ -362,8 +355,8 @@ private:
     }
 
     void PollSetup(TickType_t now) {
-        if (!setup_cancelled_.load()) {
-            const auto status = setup_.View().status;
+        const auto status = setup_.Status();
+        if (!setup_cancelled_.load() || status == SetupStatus::Saved) {
             if (status == SetupStatus::AccessPoint || status == SetupStatus::Retry) {
                 has_ip_.store(false);
                 wifi_failed_.store(false);
@@ -375,25 +368,15 @@ private:
     }
 
     void FinishSetup() {
-        const bool saved = setup_.View().status == SetupStatus::CheckingRelay;
         const bool cancelled = setup_cancelled_.exchange(false);
-        if (saved) {
-            profile_ = setup_.SavedProfile();
-            wifi_configured_.store(true);
-        }
+        const bool dismissed = setup_.Status() == SetupStatus::Idle;
         setup_.End();
         DisconnectWifi();
-        restore_emergency_.store(false);
+        const bool join = resume_after_setup_ && RequestOnline();
+        restore_emergency_.store(!cancelled && !join);
         retry_at_.store(xTaskGetTickCount() + kRecoveryInterval);
         SetRoute(Route::Restoring);
-        if (cancelled) {
-            setup_.Show(SetupStatus::Idle);
-        } else if (!saved) {
-            setup_.Show(SetupStatus::Failed);
-        }
-        if ((saved || resume_after_setup_) && !RequestOnline() && saved && !cancelled) {
-            setup_.Show(SetupStatus::WifiOnly);
-        }
+        setup_.Show(cancelled || dismissed ? SetupStatus::Idle : SetupStatus::Failed);
         resume_after_setup_ = false;
         LogHeap("Wi-Fi setup finished");
     }
@@ -404,16 +387,14 @@ private:
     }
 
     void UpdateWifiSignal(TickType_t now) {
-        if (!has_ip_.load() || (wifi_signal_.load() != 0 &&
+        if (!WifiConnected() || (wifi_signal_.load() != 0 &&
                                now - wifi_signal_at_ < kWifiSignalInterval)) {
             return;
         }
         wifi_ap_record_t access_point{};
         wifi_signal_at_ = now;
-        if (esp_wifi_sta_get_ap_info(&access_point) == ESP_OK && has_ip_.load()) {
+        if (esp_wifi_sta_get_ap_info(&access_point) == ESP_OK && WifiConnected()) {
             wifi_signal_.store(WifiSignalLevel(access_point.rssi));
-        } else {
-            wifi_signal_.store(0);
         }
     }
 
@@ -487,7 +468,7 @@ private:
         sockaddr_in remote{};
         remote.sin_family = AF_INET;
         remote.sin_addr.s_addr = udp_address_.address;
-        remote.sin_port = htons(CONFIG_WALKIE_NATIONAL_UDP_PORT);
+        remote.sin_port = htons(remote_.voice_port);
         return bind(socket_, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0 &&
                connect(socket_, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) == 0;
     }
@@ -500,10 +481,10 @@ private:
         esp_mqtt_client_config_t config{};
         config.broker.address.hostname = address;
         config.broker.address.transport = MQTT_TRANSPORT_OVER_TCP;
-        config.broker.address.port = CONFIG_WALKIE_NATIONAL_MQTT_PORT;
-        config.credentials.client_id = kDeviceId;
-        config.credentials.username = kDeviceId;
-        config.credentials.authentication.password = kMqttPassword;
+        config.broker.address.port = remote_.registration_port;
+        config.credentials.client_id = remote_.username;
+        config.credentials.username = remote_.username;
+        config.credentials.authentication.password = remote_.password;
         config.session.protocol_ver = MQTT_PROTOCOL_V_3_1_1;
         config.session.keepalive = 10;
         config.network.timeout_ms = 1200;
@@ -617,8 +598,6 @@ private:
             ap_channel_.store(primary);
             backoff_ = kFirstBackoff;
             recovery_offered_.store(false);
-            if (setup_.View().status == SetupStatus::CheckingRelay) setup_.Show(SetupStatus::RemoteReady);
-            initial_join_ = false;
             SetRoute(Route::Online);
             if (!Publish(Control::Hello)) {
                 Drop("cannot report remote readiness");
@@ -830,14 +809,12 @@ private:
         const bool cancelled = cancel_probe_.load();
         const bool setup_requested = setup_requested_.load();
         restore_emergency_.store(force_emergency || (!setup_requested && (online ||
-                                 (joining && !cancelled && initial_join_))));
-        initial_join_ = false;
+                                 (joining && !cancelled))));
         join_now_.store(false);
         if (!discovered && !cancelled && !setup_requested && !force_emergency) {
             recovery_offered_.store(false);
             DismissRecovery();
         }
-        if (setup_.View().status == SetupStatus::CheckingRelay) setup_.Show(SetupStatus::WifiOnly);
         if (online && press_ != 0) {
             SetTalkStatus(TalkStatus::Interrupted, xTaskGetTickCount());
         } else if (joining && !online && !cancelled && !setup_requested) {
@@ -904,16 +881,17 @@ private:
     std::atomic<TickType_t> talk_status_at_{0};
     AudioCallbacks audio_{};
     WifiProfile profile_{};
+    RemoteProfile remote_{};
     WifiSetup setup_{};
     QueueHandle_t mqtt_messages_ = nullptr;
     SemaphoreHandle_t socket_lock_ = nullptr;
     bool enabled_ = false;
     bool remote_configured_ = false;
-    bool initial_join_ = true;
     bool resume_after_setup_ = false;
     Phase phase_ = Phase::Idle;
-    Lookup mqtt_address_{kMqttHost};
-    Lookup udp_address_{kUdpHost};
+    ip_addr_t dns_server_{};
+    Lookup mqtt_address_{};
+    Lookup udp_address_{};
     esp_mqtt_client_handle_t mqtt_ = nullptr;
     int socket_ = -1;
     int subscription_id_ = -1;
@@ -962,6 +940,7 @@ void BeginProbe() { link.BeginProbe(); }
 void CancelProbe() { link.CancelProbe(); }
 void LocalRestored() { link.LocalRestored(); }
 uint8_t AccessPointChannel() { return link.AccessPointChannel(); }
+bool WifiConnected() { return link.WifiConnected(); }
 uint8_t WifiSignal() { return link.WifiSignal(); }
 bool RelayConnected() { return link.RelayConnected(); }
 PeerStatus RemotePeerStatus() { return link.RemotePeerStatus(); }
@@ -974,7 +953,8 @@ void RequestLocal() { link.RequestLocal(); }
 bool RequestOnline() { return link.RequestOnline(); }
 bool StartWifiSetup() { return link.StartWifiSetup(); }
 void CloseWifiSetup() { link.CloseWifiSetup(); }
-SetupView WifiSetupView() { return link.WifiSetupView(); }
+SetupStatus WifiSetupStatus() { return link.WifiSetupStatus(); }
+uint32_t SetupHotspotSuffix() { return link.SetupHotspotSuffix(); }
 void SetPress(uint32_t press) { link.SetPress(press); }
 bool HasGrant(uint32_t press) { return link.HasGrant(press); }
 bool SendVoice(uint32_t press, uint32_t sequence, const walkie::Packet& packet) {

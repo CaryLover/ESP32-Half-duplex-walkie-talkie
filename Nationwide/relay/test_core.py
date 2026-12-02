@@ -227,6 +227,32 @@ class CurrentProtocolTest(unittest.TestCase):
         self.probe("watcher", 1.3)
         self.grant(3, 1.4)
 
+    def test_live_group_changes_preserve_unaffected_sessions_and_end_old_floor(self):
+        groups = dict.fromkeys((*self.devices, "spare"), "home")
+        self.relay.update_devices(groups, set(), 0.9)
+        self.address["spare"] = ("127.0.0.1", 10003)
+        self.challenge["spare"] = self.probe_id["spare"] = 0
+        for device in groups:
+            self.register(device)
+        talk = self.grant()
+        self.voice("passport", talk, 0, 1.12)
+        self.assertEqual({address for _, address in self.media}, {self.address["watcher"], self.address["spare"]})
+        self.media.clear()
+
+        self.relay.update_devices({**groups, "watcher": "other"}, {"watcher"}, 1.13)
+        self.voice("passport", talk, 1, 1.14)
+        self.assertEqual([address for _, address in self.media], [self.address["spare"]])
+        self.media.clear()
+
+        old_token = self.token["passport"]
+        self.relay.update_devices({"watcher": "other", "spare": "home"}, {"passport"}, 1.15)
+        self.assertEqual(NUMBERS.unpack(self.reply("spare", Control.END)), (talk, 1))
+        self.assertNotIn(old_token, self.relay.owners)
+        self.voice("passport", talk, 2, 1.16)
+        self.assertEqual(self.media, [])
+        self.assertIn("spare", self.relay.sessions)
+        self.assertEqual(self.relay.floors, {})
+
     def test_tail_accepts_missing_frames_and_rejects_duplicates_and_late_frames(self):
         for device in self.devices:
             self.register(device)

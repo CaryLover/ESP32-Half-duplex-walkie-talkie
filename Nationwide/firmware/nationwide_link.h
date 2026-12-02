@@ -26,6 +26,7 @@ void BeginProbe();
 void CancelProbe();
 void LocalRestored();
 uint8_t AccessPointChannel();
+bool WifiConnected();
 uint8_t WifiSignal();
 bool RelayConnected();
 PeerStatus RemotePeerStatus();
@@ -38,7 +39,8 @@ void RequestLocal();
 bool RequestOnline();
 bool StartWifiSetup();
 void CloseWifiSetup();
-SetupView WifiSetupView();
+SetupStatus WifiSetupStatus();
+uint32_t SetupHotspotSuffix();
 
 void SetPress(uint32_t press);
 bool HasGrant(uint32_t press);

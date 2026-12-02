@@ -1,30 +1,17 @@
 """Run the plaintext MQTT control service and UDP voice relay."""
 
 import asyncio
-import json
 import logging
 import os
 from pathlib import Path
-import re
 import signal
+import sqlite3
 import threading
 
-from core import DEVICE_ID, Relay, TOPIC
+from core import Relay, TOPIC
+from registry import Registry, RELAY_USER, load_devices
 
 log = logging.getLogger(__name__)
-RELAY_USER = "_relay"
-GROUP = re.compile(r"[a-zA-Z0-9_-]{1,32}")
-
-
-def load_devices(path: Path) -> dict[str, str]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not data:
-        raise ValueError("devices.json must contain an object mapping device IDs to groups")
-    for device, group in data.items():
-        if (not DEVICE_ID.fullmatch(device) or device == RELAY_USER
-                or not isinstance(group, str) or not GROUP.fullmatch(group)):
-            raise ValueError(f"Invalid device/group entry: {device!r}")
-    return data
 
 
 class UdpProtocol(asyncio.DatagramProtocol):
@@ -54,7 +41,14 @@ async def run():
     import paho.mqtt.client as mqtt
 
     devices_path = Path(os.environ.get("TALKER_DEVICES", "runtime/devices.json"))
-    devices = load_devices(devices_path)
+    db_path = os.environ.get("TALKER_DB")
+    registry = Registry(Path(db_path)) if db_path else None
+    if registry:
+        registry.initialize(devices_path)
+        records = registry.enabled()
+        devices = {device: group for device, (group, _) in records.items()}
+    else:
+        devices = load_devices(devices_path)
     host = os.environ.get("TALKER_MQTT_HOST", "127.0.0.1")
     mqtt_port = int(os.environ.get("TALKER_MQTT_PORT", "1883"))
     udp_port = int(os.environ.get("TALKER_UDP_PORT", "40100"))
@@ -110,21 +104,55 @@ async def run():
         loop.add_signal_handler(signal.SIGTERM, stop.set)
     log.info("UDP relay on port %d, %d provisioned devices", udp_port, len(devices))
     next_report = loop.time() + 60
+    next_subscribe = 0
+    next_snapshot = 0
+    last_ready = None
+    registry_available = True
     try:
         while not stop.is_set():
             try:
-                await asyncio.wait_for(stop.wait(), timeout=1)
+                await asyncio.wait_for(stop.wait(), timeout=0.5)
             except TimeoutError:
-                now = loop.time()
                 relay = server.relay
+                if registry:
+                    try:
+                        updated = await asyncio.to_thread(registry.enabled)
+                    except sqlite3.Error:
+                        if registry_available:
+                            log.error("Device registry unavailable, withdrawing remote sessions")
+                        registry_available = False
+                        updated = {}
+                    else:
+                        if not registry_available:
+                            log.info("Device registry available again")
+                        registry_available = True
+                    if updated != records:
+                        changed = {device for device, value in records.items() if updated.get(device) != value}
+                        relay.update_devices({device: group for device, (group, _) in updated.items()},
+                                             changed, loop.time())
+                        log.info("Device registry updated: enabled=%d, invalidated=%d", len(updated), len(changed))
+                        records = updated
+                now = loop.time()
                 relay.expire(now)
+                if registry and registry_available:
+                    ready = {device: records[device][1] for device, session in relay.sessions.items()
+                             if session.ready(now) and uplinks_ready.is_set()}
+                    if now >= next_snapshot or ready != last_ready:
+                        try:
+                            await asyncio.to_thread(registry.record_readiness, ready)
+                        except sqlite3.Error:
+                            log.warning("Could not publish relay status to the device registry")
+                        else:
+                            last_ready = ready
+                            next_snapshot = now + 2
                 if now >= next_report:
                     log.info("Sessions=%d ready=%d reconnections=%d forwarded_frames=%d",
                              len(relay.sessions), sum(session.ready(now) for session in relay.sessions.values()),
                              relay.reconnections, relay.forwarded_frames)
                     next_report = now + 60
-                if client.is_connected() and not uplinks_ready.is_set():
+                if now >= next_subscribe and client.is_connected() and not uplinks_ready.is_set():
                     client.subscribe(f"{TOPIC}/+/up", qos=1)
+                    next_subscribe = now + 1
     finally:
         client.disconnect()
         client.loop_stop()

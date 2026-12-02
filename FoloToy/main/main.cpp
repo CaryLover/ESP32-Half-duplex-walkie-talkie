@@ -88,6 +88,7 @@ constexpr char kAudioNamespace[] = "passport_walkie";
 constexpr char kAudioKey[] = "levels";
 constexpr char kChannelsKey[] = "channels";
 std::atomic<uint32_t> settings_view{SettingsMenu{}.Pack()};
+nationwide::NetworkMenu network_menu;
 QueueHandle_t receive_queue;
 QueueHandle_t transmit_queue;
 SemaphoreHandle_t transmit_ready;
@@ -567,7 +568,7 @@ void ClickSettingsMenu(SettingsMenu& menu, AudioLevels& saved_levels, RadioSetti
             menu.save_failed = true;
             return;
         }
-        if (menu.item == SettingsItem::Remote) {
+        if (menu.item == SettingsItem::TalkMode) {
             if (menu.confirmed) {
                 menu.save_failed = !nationwide::RequestOnline();
                 if (menu.save_failed) return;
@@ -583,26 +584,15 @@ void ClickSettingsMenu(SettingsMenu& menu, AudioLevels& saved_levels, RadioSetti
         menu.save_failed = false;
         switch (menu.item) {
         case SettingsItem::Network:
-            menu.save_failed = !nationwide::StartWifiSetup();
-            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+            menu.save_failed = !network_menu.OpenWifi();
+            if (!menu.save_failed) scan.Stop();
             return;
-        case SettingsItem::Local:
-            nationwide::RequestLocal();
-            if (nationwide::CurrentRoute() == nationwide::Route::Local) {
-                menu.save_failed = ApplyRadioSettings(kEmergencyChannels, kEmergencyChannels,
-                                                      false, scan) != ESP_OK;
-            }
-            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+        case SettingsItem::RemoteConfig:
+            network_menu.OpenRemote();
             return;
-        case SettingsItem::Preset:
-            menu.save_failed = nationwide::CurrentRoute() != nationwide::Route::Local ||
-                               ApplyRadioSettings(saved_channels, saved_channels,
-                                                  saved_channels.rf == kAutoRadio, scan) != ESP_OK;
-            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
-            return;
-        case SettingsItem::Remote:
-            menu.save_failed = !nationwide::RequestOnline();
-            if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+        case SettingsItem::TalkMode:
+            menu.remote_mode = nationwide::RelayConnected();
+            menu.phase = SettingsPhase::Edit;
             return;
         case SettingsItem::Factory:
             menu.confirmed = false;
@@ -615,6 +605,21 @@ void ClickSettingsMenu(SettingsMenu& menu, AudioLevels& saved_levels, RadioSetti
             menu.phase = SettingsPhase::Edit;
             return;
         }
+    }
+
+    if (menu.item == SettingsItem::TalkMode) {
+        menu.save_failed = false;
+        if (menu.remote_mode) {
+            menu.save_failed = !nationwide::RequestOnline();
+        } else {
+            nationwide::RequestLocal();
+            if (nationwide::CurrentRoute() == nationwide::Route::Local) {
+                menu.save_failed = ApplyRadioSettings(kEmergencyChannels, kEmergencyChannels,
+                                                      false, scan) != ESP_OK;
+            }
+        }
+        if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+        return;
     }
 
     esp_err_t result = ESP_OK;
@@ -902,22 +907,25 @@ bool IsReceiving(TickType_t now) {
            now - last_played_at.load() < kReceiveIndicatorHold;
 }
 
-DisplayState CurrentDisplayState(BatteryStatus battery, TickType_t now) {
+void ReadDisplayState(DisplayState& state, BatteryStatus battery, TickType_t now) {
     const auto route = nationwide::CurrentRoute();
-    const uint8_t channel = route == nationwide::Route::Online ? nationwide::AccessPointChannel()
-                          : route == nationwide::Route::Local ? active_rf_channel.load() : 0;
-    DisplayMode mode = DisplayMode::Idle;
-    if (!HasAudioRoute()) {
-        mode = DisplayMode::Searching;
-    } else if (CanSendAudio(ptt_state.load())) {
-        mode = DisplayMode::Sending;
-    } else if (IsReceiving(now)) {
-        mode = DisplayMode::Receiving;
-    }
-    return {mode, walkie_channel.load(), channel, battery.percent,
-            SettingsMenu::Unpack(settings_view.load()), battery.charge, nationwide::WifiSignal(),
-            nationwide::RelayConnected(), nationwide::WifiConfigured(), nationwide::WifiSetupView(),
-            nationwide::RemotePeerStatus(), nationwide::LastTalkStatus()};
+    state.radio_channel = route == nationwide::Route::Online ? nationwide::AccessPointChannel()
+                        : route == nationwide::Route::Local ? active_rf_channel.load() : 0;
+    state.mode = !HasAudioRoute() ? DisplayMode::Searching
+               : CanSendAudio(ptt_state.load()) ? DisplayMode::Sending
+               : IsReceiving(now) ? DisplayMode::Receiving : DisplayMode::Idle;
+    state.wifi_connected = nationwide::WifiConnected();
+    state.wifi_signal = state.wifi_connected ? nationwide::WifiSignal() : 0;
+    state.relay_connected = state.wifi_connected && nationwide::RelayConnected();
+    network_menu.ReadView(state.network);
+    state.logical_channel = walkie_channel.load();
+    state.battery_percent = battery.percent;
+    state.settings = SettingsMenu::Unpack(settings_view.load());
+    state.charge = battery.charge;
+    state.wifi_configured = nationwide::WifiConfigured();
+    state.peer = nationwide::RemotePeerStatus();
+    state.talk_status = nationwide::LastTalkStatus();
+    PassportDisplay::AnimateAddress(state.network, now);
 }
 
 esp_err_t RunDisplay() {
@@ -925,7 +933,9 @@ esp_err_t RunDisplay() {
     vTaskDelay(pdMS_TO_TICKS(50));
     ESP_RETURN_ON_ERROR(display.Start(), kTag, "start screen");
     ESP_RETURN_ON_ERROR(display.StartBacklight(), kTag, "start screen backlight");
-    DisplayState state{};
+    // The network menu snapshot includes the entire relay address.
+    static DisplayState state{};
+    static DisplayState next{};
     bool lit = false;
     BatteryStatus battery{};
     TickType_t last_battery_sample = xTaskGetTickCount() - kBatteryInterval;
@@ -936,7 +946,7 @@ esp_err_t RunDisplay() {
                 battery = audio.ReadBattery();
                 last_battery_sample = now;
             }
-            const auto next = CurrentDisplayState(battery, now);
+            ReadDisplayState(next, battery, now);
             if (!lit || !(next == state)) {
                 ESP_RETURN_ON_ERROR(display.Draw(next), kTag, "update screen");
                 state = next;
@@ -980,6 +990,7 @@ void PollButton(void*) {
     unsigned log_interval = 0;
     while (true) {
         const auto now = xTaskGetTickCount();
+        network_menu.Poll();
         PassportKey key = PassportKey::None;
         if (audio.ReadKey(key) != ESP_OK) {
             SetTalking(false);
@@ -1009,10 +1020,11 @@ void PollButton(void*) {
                     if (action == ButtonAction::DoubleTap && held < kTalkHold) {
                         menu.phase = SettingsPhase::Select;
                         menu.item = SettingsItem::Speaker;
-                    } else if (action == ButtonAction::MenuClick && held < kTalkHold) {
-                        if (nationwide::WifiSetupView().status != nationwide::SetupStatus::Idle) {
-                            nationwide::CloseWifiSetup();
-                        } else {
+                    } else if (action == ButtonAction::MenuClick) {
+                        if (network_menu.Open()) {
+                            if (held < kTalkHold) network_menu.Click();
+                            else network_menu.Back();
+                        } else if (held < kTalkHold) {
                             ClickSettingsMenu(menu, saved_levels, saved_channels, scan);
                         }
                     }
@@ -1026,13 +1038,15 @@ void PollButton(void*) {
                     screen_awake.store(true);
                     if (settled == PassportKey::Ok) {
                         press_started = candidate_since;
-                        if (menu.Open() || nationwide::WifiSetupView().status != nationwide::SetupStatus::Idle) {
+                        if (menu.Open() || network_menu.Open()) {
                             action = ButtonAction::MenuClick;
                         } else if (short_press && press_started - short_released_at <= kDoubleTapWindow) {
                             action = ButtonAction::DoubleTap;
                         } else {
                             action = ButtonAction::PendingTalk;
                         }
+                    } else if (network_menu.Open()) {
+                        network_menu.Turn(settled == PassportKey::Up ? -1 : 1);
                     } else if (menu.Open()) {
                         const auto previous = menu.levels;
                         const bool up = settled == PassportKey::Up;
@@ -1050,7 +1064,7 @@ void PollButton(void*) {
             now - press_started >= kTalkHold && SetTalking(true)) {
             action = ButtonAction::Talking;
         }
-        if (button_held || (!menu.Open() && screen_awake.load() && IsReceiving(now))) {
+        if (button_held || network_menu.Open() || (!menu.Open() && screen_awake.load() && IsReceiving(now))) {
             last_activity = now;
         } else if (now - last_activity >= kScreenIdle) {
             if (menu.Open()) {
@@ -1058,8 +1072,7 @@ void PollButton(void*) {
             }
             screen_awake.store(false);
         }
-        const bool setup_visible = nationwide::WifiSetupView().status != nationwide::SetupStatus::Idle;
-        if (setup_visible || nationwide::LastTalkStatus() != nationwide::TalkStatus::Idle) {
+        if (network_menu.Open() || nationwide::LastTalkStatus() != nationwide::TalkStatus::Idle) {
             screen_awake.store(true);
             last_activity = now;
         } else if (!menu.Open() && !button_held && action == ButtonAction::Idle &&
@@ -1067,7 +1080,7 @@ void PollButton(void*) {
                    nationwide::RecoveryAvailable() && !IsReceiving(now)) {
             nationwide::DismissRecovery();
             menu.phase = SettingsPhase::Confirm;
-            menu.item = SettingsItem::Remote;
+            menu.item = SettingsItem::TalkMode;
             menu.confirmed = false;
             menu.save_failed = false;
             last_activity = now;
@@ -1075,7 +1088,8 @@ void PollButton(void*) {
         }
         settings_view.store(menu.Pack());
         PollRadio(xTaskGetTickCount(), scan,
-                  released_after_boot && candidate == PassportKey::None && !menu.Open() && !IsReceiving(now),
+                  released_after_boot && candidate == PassportKey::None &&
+                  !menu.Open() && !IsReceiving(now),
                   candidate == PassportKey::Ok && !menu.Open());
         if (++log_interval == 500) {
             log_interval = 0;
