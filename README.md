@@ -60,3 +60,9 @@ idf.py -D SDKCONFIG=sdkconfig.nationwide build
 ```bash
 python -m unittest discover -s Nationwide/relay -v
 ```
+
+## 开源协议
+
+本项目的原创代码采用 [Apache License 2.0](LICENSE)。设备目录中已有代码的版权声明和许可证继续适用，字库资源遵循其附带的 [SIL Open Font License](Nationwide/firmware/network_font.OFL.txt)。其他第三方组件按各自许可证使用。
+
+部署配置使用独立运行的 EMQX 开源版 `5.8.8`，其许可证为 Apache License 2.0。EMQX 从 `5.9.0` 起改用 Business Source License 1.1，升级前请核对目标版本的许可条件。详见 [EMQX 许可说明](https://www.emqx.com/en/content/license-faq)。
