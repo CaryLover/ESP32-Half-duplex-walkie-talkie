@@ -151,13 +151,14 @@ chmod 0600 runtime/admin.env
 nano runtime/admin.env
 ```
 
-保留脚本生成的 `TALKER_ADMIN_PASSWORD_HASH` 和两侧单引号，再添加下列四项。将示例中的 Key 和 Secret 替换为刚创建的值。
+保留脚本生成的 `TALKER_ADMIN_PASSWORD_HASH` 和两侧单引号，再添加下列五项。将示例中的 Key 和 Secret 替换为刚创建的值。
 
 ```dotenv
 TALKER_ADMIN_USER=admin
 TALKER_EMQX_KEY='替换为API Key'
 TALKER_EMQX_SECRET='替换为API Secret'
 TALKER_ADMIN_PUBLIC_HOST=mqtt.liqihr.com
+TALKER_ADMIN_PUBLIC_PORT=443
 ```
 
 在 `/opt/talker/Nationwide/.env` 中设置公网 MQTT、UDP 以及本机管理台后端端口。
@@ -168,20 +169,7 @@ TALKER_UDP_BIND=0.0.0.0
 TALKER_ADMIN_LOCAL_PORT=18085
 ```
 
-当前仓库的后端默认要求公网请求带 `:18084`。本流程使用 HTTPS 默认端口 443，浏览器发送的 `Host` 为域名。在 VPS 上编辑 `relay/admin.py`，如果还存在下列代码：
-
-```python
-self.public_authority = f"{public_host}:{PUBLIC_PORT}" if public_host else None
-```
-
-改为下列代码，并删掉原来的 `PUBLIC_PORT = 18084`。
-
-```python
-self.public_authority = public_host or None
-```
-
-在重建管理台前完成这项修改。它是部署副本上的本地改动，更新部署代码后应复核。Compose 继续将 VPS 的 `127.0.0.1:18085` 映射到容器的 `18084`。
-
+公网端口由 `TALKER_ADMIN_PUBLIC_PORT` 配置，不需要修改 Python 源码。Compose 仍将 VPS 的 `127.0.0.1:18085` 映射到容器的 `18084`，与公网端口无关。若旧部署曾手改 `relay/admin.py` 来支持 443，升级时先备份本地改动，采用新版的端口配置，再重建管理台。继续使用公网 18084 的部署请参见[兼容配置](Nationwide/README.md#用-nginx-开放公网-https)。
 ```bash
 docker compose --profile admin up -d --build --wait
 docker compose --profile admin ps
@@ -216,12 +204,11 @@ certbot certonly --webroot -w /var/www/letsencrypt \
   --cert-name mqtt.liqihr.com -d mqtt.liqihr.com
 ```
 
-证书签发成功后，从仓库模板生成服务器配置，将对外端口改为 HTTPS 默认的 **443**。若使用其他域名，应同步修改 `server_name`、证书路径及 `TALKER_ADMIN_PUBLIC_HOST`。
+证书签发成功后，安装仓库的 Nginx 模板，默认监听 HTTPS **443**。若使用其他域名，应同步修改 `server_name`、证书路径及 `TALKER_ADMIN_PUBLIC_HOST`。
 
 ```bash
 cd /opt/talker/Nationwide
-sed 's/listen 18084 ssl;/listen 443 ssl;/' deploy/nginx-admin.conf \
-  > /etc/nginx/conf.d/talker-admin.conf
+install -m 0644 deploy/nginx-admin.conf /etc/nginx/conf.d/talker-admin.conf
 nginx -t && systemctl reload nginx
 ss -ltnp 'sport = :443'
 
@@ -262,7 +249,7 @@ docker compose logs --tail=30 -f relay
 | --- | --- |
 | `docker ps` 显示 `127.0.0.1:18085->18084/tcp` | 这是本机到容器的映射。用 `ss -ltnp 'sport = :443'` 查看 Nginx。 |
 | Nginx 校验通过但 443 没有监听 | 检查实际载入的 `talker-admin.conf`，监听行应是 `listen 443 ssl;`，重载后再核对。 |
-| 本机 HTTPS 返回 403 | 核对 `TALKER_ADMIN_PUBLIC_HOST`、后端 `public_authority`、Nginx 传递的 `Host` 和 `X-Forwarded-Proto`，确认修改后已重建 admin。 |
+| 本机 HTTPS 返回 403 | 核对 `TALKER_ADMIN_PUBLIC_HOST`、`TALKER_ADMIN_PUBLIC_PORT`、Nginx 传递的 `Host` 和 `X-Forwarded-Proto`，确认修改后已重建 admin。 |
 | 本机 HTTPS 返回 200，外网无法访问 | 核对公网上的 DNS 解析，以及云防火墙的 `443/tcp`。 |
 | EMQX 报 `authentication_failure` | 检查设备账号是否启用，用户名大小写和新密码是否正确。 |
 | 已注册但 `ready` 一直少于 2 | 核对设备语音端口、Docker 发布地址、云防火墙的 `40100/udp`，并确认设备都处于远距模式。 |

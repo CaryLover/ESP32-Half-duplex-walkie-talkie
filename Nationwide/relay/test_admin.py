@@ -216,8 +216,8 @@ class AdminTest(unittest.TestCase):
         self.assertFalse(self.device("passport01")["voice_ready"])
         self.assertTrue(self.device("passport01")["mqtt_online"])
 
-    def start_admin(self, auth, *, public_host=""):
-        server = self.enterContext(AdminServer(("127.0.0.1", 0), auth, self.management, public_host=public_host))
+    def start_admin(self, auth, **options):
+        server = self.enterContext(AdminServer(("127.0.0.1", 0), auth, self.management, **options))
         address = f"127.0.0.1:{server.server_port}"
 
         def request(path, data=None, *, headers=None):
@@ -230,19 +230,30 @@ class AdminTest(unittest.TestCase):
         return request, {"Origin": f"http://{address}"}
 
     def test_public_https_origin_and_secure_session_cookie(self):
+        for host, options in (
+            ("admin.example.test:18084", {}),
+            ("admin.example.test:18084", {"public_port": 18084}),
+            ("admin.example.test", {"public_port": 443}),
+        ):
+            with self.subTest(host=host, options=options):
+                self.assert_public_https_login(host, **options)
+
+    def assert_public_https_login(self, host, **options):
         password = "test-admin-password"
         auth = Auth("tester", hash_password(password), self.registry)
-        request, _ = self.start_admin(auth, public_host="admin.example.test")
-        host = "admin.example.test:18084"
+        request, _ = self.start_admin(auth, public_host="admin.example.test", **options)
         login = {"user": "tester", "password": password}
         headers = {"Host": host, "X-Forwarded-Proto": "https", "Origin": f"https://{host}"}
 
         self.assertEqual(request("/", headers={"Host": host})[0], 403)
-        self.assertEqual(request("/", headers={**headers, "Host": "unconfigured.example.test:18084"})[0], 403)
+        self.assertEqual(request("/", headers={**headers, "Host": "unconfigured.example.test"})[0], 403)
         self.assertEqual(request("/")[0], 200)
         self.assertEqual(request("/", headers=headers)[0], 200)
         self.assertEqual(request("/api/overview", headers=headers)[0], 401)
         self.assertEqual(request("/api/login", login, headers={**headers, "Origin": f"http://{host}"})[0], 403)
+        other_port_host = "admin.example.test" if ":" in host else "admin.example.test:18084"
+        self.assertEqual(request("/", headers={**headers, "Host": other_port_host})[0], 403)
+        self.assertEqual(request("/api/login", login, headers={**headers, "Origin": f"https://{other_port_host}"})[0], 403)
         code, response, body = request("/api/login", login, headers=headers)
         self.assertEqual(code, 200)
         self.assertIn("; Secure", response["Set-Cookie"])
@@ -252,6 +263,15 @@ class AdminTest(unittest.TestCase):
         code, response, _ = request("/api/logout", {}, headers=headers)
         self.assertEqual(code, 200)
         self.assertIn("Max-Age=0; Secure", response["Set-Cookie"])
+
+    def test_invalid_public_port_environment(self):
+        for port in ("", "invalid", "0", "65536"):
+            with self.subTest(port=port), patch.dict("os.environ", {"TALKER_ADMIN_PUBLIC_PORT": port}), \
+                 patch("sys.argv", ["admin.py"]), redirect_stderr(StringIO()) as output:
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("TALKER_ADMIN_PUBLIC_PORT", output.getvalue())
 
     def test_http_authentication_origin_and_csrf(self):
         password = "test-admin-password"

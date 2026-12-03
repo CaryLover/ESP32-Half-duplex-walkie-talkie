@@ -30,7 +30,7 @@ COOKIE = "talker_admin"
 EXPIRED_COOKIE = f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
 LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?")
 DNS_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
-PUBLIC_PORT = 18084
+DEFAULT_PUBLIC_PORT = 18084
 ADMIN_USER = re.compile(r"[a-zA-Z0-9_.-]{1,32}")
 STATIC = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
@@ -130,12 +130,16 @@ class Auth:
 
 
 class AdminServer(ThreadingHTTPServer):
-    def __init__(self, address, auth, management, *, public_host=""):
+    def __init__(self, address, auth, management, *, public_host="", public_port=DEFAULT_PUBLIC_PORT):
         if public_host and (len(public_host) > 253 or not DNS_HOST.fullmatch(public_host)):
             raise ValueError("TALKER_ADMIN_PUBLIC_HOST must be a lowercase DNS hostname without a port")
+        if not isinstance(public_port, int) or not 1 <= public_port <= 65535:
+            raise ValueError("TALKER_ADMIN_PUBLIC_PORT must be an integer from 1 to 65535")
         super().__init__(address, Handler)
         self.auth, self.management = auth, management
-        self.public_authority = f"{public_host}:{PUBLIC_PORT}" if public_host else None
+        self.public_authority = None
+        if public_host:
+            self.public_authority = public_host if public_port == 443 else f"{public_host}:{public_port}"
         root = Path(__file__).with_name("web")
         self.assets = {url: ((root / name).read_bytes(), kind) for url, (name, kind) in STATIC.items()}
 
@@ -275,6 +279,12 @@ def main():
             parser.error(f"Passwords must match and contain {PASSWORD_MIN} to {PASSWORD_MAX} characters without line breaks")
         print(f"TALKER_ADMIN_PASSWORD_HASH='{hash_password(password)}'")
         return
+    try:
+        public_port = int(os.environ.get("TALKER_ADMIN_PUBLIC_PORT", str(DEFAULT_PUBLIC_PORT)))
+    except ValueError:
+        parser.error("TALKER_ADMIN_PUBLIC_PORT must be an integer from 1 to 65535")
+    if not 1 <= public_port <= 65535:
+        parser.error("TALKER_ADMIN_PUBLIC_PORT must be an integer from 1 to 65535")
     registry = Registry(Path(os.environ.get("TALKER_DB", "runtime/state/devices.sqlite3")))
     registry.initialize(Path(os.environ.get("TALKER_DEVICES", "runtime/devices.json")))
     auth = Auth(os.environ.get("TALKER_ADMIN_USER", "admin"), os.environ.get("TALKER_ADMIN_PASSWORD_HASH", ""), registry)
@@ -282,7 +292,8 @@ def main():
                   os.environ.get("TALKER_EMQX_KEY", ""), os.environ.get("TALKER_EMQX_SECRET", ""))
     address = (os.environ.get("TALKER_ADMIN_BIND", "127.0.0.1"), int(os.environ.get("TALKER_ADMIN_PORT", "18084")))
     with AdminServer(address, auth, Management(registry, broker),
-                     public_host=os.environ.get("TALKER_ADMIN_PUBLIC_HOST", "")) as server:
+                     public_host=os.environ.get("TALKER_ADMIN_PUBLIC_HOST", ""),
+                     public_port=public_port) as server:
         log.info("Talker admin listening on port %d", server.server_port)
         server.serve_forever()
 

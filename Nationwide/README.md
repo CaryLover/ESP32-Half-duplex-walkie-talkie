@@ -39,14 +39,16 @@ Dashboard 保持绑定本机 `18083/tcp`。可通过 SSH 转发访问，查看�
 
 登录后，点击右上角的「修改密码」，输入当前密码及两次新密码。保存后，请使用新密码重新登录。管理台将密码哈希保存在 SQLite 中，重启后继续使用新密码。数据库有该管理员的密码哈希时，会优先使用它登录。
 
-### 用 Nginx 开放公网 18084
+### 用 Nginx 开放公网 HTTPS
 
 以下示例使用 `mqtt.liqihr.com`。先确认所用域名指向 VPS，且 VPS 上有该域名的有效 TLS 证书。更换域名时，`runtime/admin.env`、Nginx 的 `server_name` 和证书须使用同一域名。
 
-1. 在现有 `.env` 里添加或更新 `TALKER_ADMIN_LOCAL_PORT=18085`。在现有 `runtime/admin.env` 里添加或更新 `TALKER_ADMIN_PUBLIC_HOST=mqtt.liqihr.com`。
+1. 在现有 `.env` 里添加或更新 `TALKER_ADMIN_LOCAL_PORT=18085`。在现有 `runtime/admin.env` 里添加或更新 `TALKER_ADMIN_PUBLIC_HOST=mqtt.liqihr.com` 和 `TALKER_ADMIN_PUBLIC_PORT=443`。
 2. 在部署目录执行 `docker compose --profile admin up -d --build --no-deps admin`，将管理台后端映射到本机 `127.0.0.1:18085`。
 3. 检查 [Nginx 配置](deploy/nginx-admin.conf) 的证书路径，将文件安装到 Nginx 读取的 `conf.d` 目录后执行 `sudo nginx -t && sudo systemctl reload nginx`。
-4. 在云防火墙或安全组和已启用的系统防火墙中放通入站 `18084/tcp`，再用外网浏览器访问 [HTTPS 管理台](https://mqtt.liqihr.com:18084/)。如需继续用 SSH 转发，目标端口改为 `18085`。
+4. 在云防火墙或安全组和已启用的系统防火墙中放通入站 `443/tcp`，再用外网浏览器访问 [HTTPS 管理台](https://mqtt.liqihr.com/)。如需继续用 SSH 转发，目标端口改为 `18085`。
+
+继续使用旧版公网 `18084` 时，保留现有 Nginx 站点配置；若从新模板重新安装，将 `listen 443 ssl;` 改回 `listen 18084 ssl;`。将 `TALKER_ADMIN_PUBLIC_PORT` 保持未设置（默认 `18084`）或显式设为 `18084`，浏览器仍使用带 `:18084` 的 HTTPS 地址。本机后端和容器端口不变。
 
 先创建群组，再登记设备。同一条记录的设备 ID、Client ID 和 MQTT 用户名相同。「MQTT 连接」来自 EMQX，「语音状态」来自中继的房间会话及 UDP 探活。停用会移除账号并断开 MQTT，重新启用时需输入一个 MQTT 密码。密码重置后，把新密码写入设备接入配置。审核记录可用 `docker compose logs admin` 查看。
 
