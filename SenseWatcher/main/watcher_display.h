@@ -30,6 +30,7 @@ struct DisplayState {
     uint8_t wifi_signal;
     bool wifi_connected;
     bool relay_connected;
+    bool online_selected;
     bool wifi_configured;
     nationwide::NetworkMenuView network;
     nationwide::PeerStatus peer;
@@ -38,7 +39,7 @@ struct DisplayState {
     bool SameBody(const DisplayState& other) const {
         return mode == other.mode && logical_channel == other.logical_channel &&
                radio_channel == other.radio_channel && settings.Pack() == other.settings.Pack() &&
-               relay_connected == other.relay_connected &&
+               relay_connected == other.relay_connected && online_selected == other.online_selected &&
                wifi_configured == other.wifi_configured && network.revision == other.network.revision &&
                peer == other.peer && talk_status == other.talk_status;
     }

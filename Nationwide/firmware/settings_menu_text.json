@@ -41,6 +41,8 @@
     "PassportModeConfirm": "上下调整 · OK 确认",
     "WatcherModeConfirm": "滚动调整 · 按下确认",
     "ModeUnavailable": "远距不可用，请检查配置",
+    "ModeConnecting": "远距连接中",
+    "ModeConnectionFailed": "远距连接失败",
     "OpenPhoneSetup": "短按打开手机配置",
     "CancelPortal": "短按取消",
     "PortalFailed": "暂时无法开启热点",

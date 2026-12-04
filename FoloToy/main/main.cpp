@@ -591,7 +591,7 @@ void ClickSettingsMenu(SettingsMenu& menu, AudioLevels& saved_levels, RadioSetti
             network_menu.OpenRemote();
             return;
         case SettingsItem::TalkMode:
-            menu.remote_mode = nationwide::RelayConnected();
+            menu.remote_mode = nationwide::OnlineSelected();
             menu.phase = SettingsPhase::Edit;
             return;
         case SettingsItem::Factory:
@@ -917,6 +917,7 @@ void ReadDisplayState(DisplayState& state, BatteryStatus battery, TickType_t now
     state.wifi_connected = nationwide::WifiConnected();
     state.wifi_signal = state.wifi_connected ? nationwide::WifiSignal() : 0;
     state.relay_connected = state.wifi_connected && nationwide::RelayConnected();
+    state.online_selected = nationwide::OnlineSelected();
     network_menu.ReadView(state.network);
     state.logical_channel = walkie_channel.load();
     state.battery_percent = battery.percent;
@@ -1089,7 +1090,7 @@ void PollButton(void*) {
         settings_view.store(menu.Pack());
         PollRadio(xTaskGetTickCount(), scan,
                   released_after_boot && candidate == PassportKey::None &&
-                  !menu.Open() && !IsReceiving(now),
+                  !network_menu.Open() && (!menu.Open() || nationwide::OnlineSelected()) && !IsReceiving(now),
                   candidate == PassportKey::Ok && !menu.Open());
         if (++log_interval == 500) {
             log_interval = 0;

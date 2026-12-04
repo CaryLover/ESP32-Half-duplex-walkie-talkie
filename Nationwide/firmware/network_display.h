@@ -180,9 +180,15 @@ inline const char32_t* NetworkSettingLabel(SettingsItem item) {
     }
 }
 
-inline const char32_t* TalkModeLabel(const SettingsMenu& menu, bool relay_connected) {
-    const bool remote = menu.EditingTalkMode() ? menu.remote_mode : relay_connected;
+inline const char32_t* TalkModeLabel(const SettingsMenu& menu, bool online_selected) {
+    const bool remote = menu.EditingTalkMode() ? menu.remote_mode : online_selected;
     return remote ? U"远距" : U"近距";
+}
+
+inline const char32_t* TalkModeConnectionHint(bool online_selected, bool relay_connected, TalkStatus status) {
+    if (online_selected && !relay_connected) return U"远距连接中";
+    if (!online_selected && status == TalkStatus::RelayUnavailable) return U"远距连接失败";
+    return nullptr;
 }
 
 inline int SettingsFirstRow(SettingsItem selected) {

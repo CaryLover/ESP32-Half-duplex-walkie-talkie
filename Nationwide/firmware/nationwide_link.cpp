@@ -189,6 +189,9 @@ public:
     bool RelayConnected() const {
         return CurrentRoute() == Route::Online && WifiConnected() && !mqtt_failed_.load();
     }
+    bool OnlineSelected() const {
+        return enabled_ && remote_configured_ && WifiConfigured() && online_selected_.load();
+    }
     PeerStatus RemotePeerStatus() const {
         if (!RelayConnected() || wire_version_ == kLegacyVersion) return PeerStatus::Unknown;
         return peer_ready_.load() ? PeerStatus::Ready : PeerStatus::Unavailable;
@@ -202,7 +205,7 @@ public:
     bool RecoveryAvailable() const { return recovery_available_.load(); }
     void DismissRecovery() { recovery_available_.store(false); }
     void RequestLocal() {
-        join_requested_.store(false);
+        online_selected_.store(false);
         join_now_.store(false);
         recovery_offered_.store(true);
         DismissRecovery();
@@ -212,7 +215,7 @@ public:
         if (!enabled_ || !remote_configured_ || !WifiConfigured()) return false;
         if (CurrentRoute() == Route::Online) return true;
         DismissRecovery();
-        join_requested_.store(true);
+        online_selected_.store(true);
         join_now_.store(true);
         return true;
     }
@@ -587,7 +590,7 @@ private:
             }
         } else if (have_token_ && have_udp_ && now - last_welcome_ < kMqttExpiry &&
                    now - last_udp_ack_ < kUdpExpiry) {
-            if (!join_requested_.exchange(false)) {
+            if (!online_selected_.load()) {
                 if (!recovery_offered_.exchange(true)) recovery_available_.store(true);
                 Drop("Nationwide recovery probe succeeded", false, true);
                 return;
@@ -805,11 +808,11 @@ private:
 
     void Drop(const char* reason, bool force_emergency = false, bool discovered = false) {
         const bool online = CurrentRoute() == Route::Online;
-        const bool joining = join_requested_.exchange(false);
+        const bool requested_online = online_selected_.exchange(false);
         const bool cancelled = cancel_probe_.load();
         const bool setup_requested = setup_requested_.load();
         restore_emergency_.store(force_emergency || (!setup_requested && (online ||
-                                 (joining && !cancelled))));
+                                 (requested_online && !cancelled))));
         join_now_.store(false);
         if (!discovered && !cancelled && !setup_requested && !force_emergency) {
             recovery_offered_.store(false);
@@ -817,7 +820,7 @@ private:
         }
         if (online && press_ != 0) {
             SetTalkStatus(TalkStatus::Interrupted, xTaskGetTickCount());
-        } else if (joining && !online && !cancelled && !setup_requested) {
+        } else if (requested_online && !online && !cancelled && !setup_requested) {
             SetTalkStatus(TalkStatus::RelayUnavailable, xTaskGetTickCount());
         }
         granted_press_.store(0);
@@ -869,7 +872,7 @@ private:
     std::atomic<TickType_t> retry_at_{0};
     std::atomic<bool> wifi_configured_{false};
     std::atomic<bool> restore_emergency_{true};
-    std::atomic<bool> join_requested_{true};
+    std::atomic<bool> online_selected_{true};
     std::atomic<bool> join_now_{false};
     std::atomic<bool> local_requested_{false};
     std::atomic<bool> recovery_available_{false};
@@ -943,6 +946,7 @@ uint8_t AccessPointChannel() { return link.AccessPointChannel(); }
 bool WifiConnected() { return link.WifiConnected(); }
 uint8_t WifiSignal() { return link.WifiSignal(); }
 bool RelayConnected() { return link.RelayConnected(); }
+bool OnlineSelected() { return link.OnlineSelected(); }
 PeerStatus RemotePeerStatus() { return link.RemotePeerStatus(); }
 TalkStatus LastTalkStatus() { return link.LastTalkStatus(); }
 bool WifiConfigured() { return link.WifiConfigured(); }

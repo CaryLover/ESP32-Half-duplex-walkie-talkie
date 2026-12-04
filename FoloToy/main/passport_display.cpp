@@ -291,7 +291,8 @@ void DrawNetworkMenu(const Band& band, const nationwide::NetworkMenuView& menu) 
     DrawMenuText(band, menu.hint, 120, 282, menu.error ? kRed : kMuted);
 }
 
-void DrawSettings(const Band& band, const SettingsMenu& menu, bool relay_connected) {
+void DrawSettings(const Band& band, const DisplayState& state) {
+    const auto& menu = state.settings;
     if (menu.phase == SettingsPhase::Confirm) {
         const bool reset = menu.item == SettingsItem::Factory;
         band.Rect(12, 85, 216, 140, kCard);
@@ -314,7 +315,8 @@ void DrawSettings(const Band& band, const SettingsMenu& menu, bool relay_connect
         const auto item = static_cast<SettingsItem>(index);
         if (item >= SettingsItem::Network) {
             const bool mode_row = item == SettingsItem::TalkMode;
-            const auto* value = mode_row ? nationwide::TalkModeLabel(menu, relay_connected) : nationwide::kMenuArrow;
+            const auto* value = mode_row ? nationwide::TalkModeLabel(menu, state.online_selected)
+                                         : nationwide::kMenuArrow;
             DrawActionRow(band, y, nationwide::NetworkSettingLabel(item), value,
                           menu.item == item, mode_row && menu.EditingTalkMode());
             continue;
@@ -341,12 +343,16 @@ void DrawSettings(const Band& band, const SettingsMenu& menu, bool relay_connect
             }
         }
     }
+    const auto* connection_hint = nationwide::TalkModeConnectionHint(
+        state.online_selected, state.relay_connected, state.talk_status);
     if (menu.EditingTalkMode() && !menu.save_failed) {
         DrawMenuText(band, U"上下调整 · OK 确认", 120, 282, kMuted);
     } else if (menu.EditingTalkMode() && menu.remote_mode) {
         DrawMenuText(band, U"远距不可用，请检查配置", 120, 282, kRed);
     } else if (menu.save_failed) {
         band.Center(kSaveError, 120, 282, kRed, kBackground);
+    } else if (!menu.Editing() && connection_hint) {
+        DrawMenuText(band, connection_hint, 120, 282, state.online_selected ? kMuted : kRed);
     } else {
         band.Center(menu.Editing() ? kEdit : kSelect, 120, 282, kMuted, kBackground);
     }
@@ -384,7 +390,7 @@ void DrawBand(const Band& band, const DisplayState& state) {
     if (state.network.title != nullptr) {
         DrawNetworkMenu(band, state.network);
     } else if (settings_open) {
-        DrawSettings(band, state.settings, state.relay_connected);
+        DrawSettings(band, state);
     } else {
         DrawHome(band, state);
         if (state.mode == DisplayMode::Idle && !state.relay_connected && !state.wifi_configured) {

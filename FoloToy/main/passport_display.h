@@ -26,6 +26,7 @@ struct DisplayState {
     uint8_t wifi_signal;
     bool wifi_connected;
     bool relay_connected;
+    bool online_selected;
     bool wifi_configured;
     nationwide::NetworkMenuView network;
     nationwide::PeerStatus peer;
@@ -36,7 +37,7 @@ struct DisplayState {
                radio_channel == other.radio_channel && battery_percent == other.battery_percent &&
                settings.Pack() == other.settings.Pack() && charge == other.charge &&
                wifi_signal == other.wifi_signal && wifi_connected == other.wifi_connected &&
-               relay_connected == other.relay_connected &&
+               relay_connected == other.relay_connected && online_selected == other.online_selected &&
                wifi_configured == other.wifi_configured && network.revision == other.network.revision &&
                network.address_offset == other.network.address_offset &&
                peer == other.peer && talk_status == other.talk_status;

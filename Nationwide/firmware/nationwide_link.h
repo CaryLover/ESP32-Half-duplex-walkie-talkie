@@ -29,6 +29,7 @@ uint8_t AccessPointChannel();
 bool WifiConnected();
 uint8_t WifiSignal();
 bool RelayConnected();
+bool OnlineSelected();
 PeerStatus RemotePeerStatus();
 TalkStatus LastTalkStatus();
 bool WifiConfigured();

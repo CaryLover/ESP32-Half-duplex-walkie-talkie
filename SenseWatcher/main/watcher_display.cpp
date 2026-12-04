@@ -319,7 +319,8 @@ bool PutMenuPanel(uint16_t* pixels, int row) {
     return true;
 }
 
-void PutSettingsMenu(uint16_t* pixels, int row, const SettingsMenu& menu, bool relay_connected) {
+void PutSettingsMenu(uint16_t* pixels, int row, const DisplayState& state) {
+    const auto& menu = state.settings;
     if (!PutMenuPanel(pixels, row)) return;
     PutMenuLabel(pixels, row, kMenuCenter - kSettingsTitle.width / 2, kMenuY + 13,
                  kSettingsTitle, kMenuText);
@@ -352,7 +353,8 @@ void PutSettingsMenu(uint16_t* pixels, int row, const SettingsMenu& menu, bool r
             PutSettingsRow(pixels, row, y, item, *captions[index], values[index], units[index], maxima[index], menu);
         } else {
             const bool mode_row = item == SettingsItem::TalkMode;
-            const auto* value = mode_row ? nationwide::TalkModeLabel(menu, relay_connected) : nationwide::kMenuArrow;
+            const auto* value = mode_row ? nationwide::TalkModeLabel(menu, state.online_selected)
+                                         : nationwide::kMenuArrow;
             PutActionRow(pixels, row, y, nationwide::NetworkSettingLabel(item), value,
                          menu.item == item, mode_row && menu.EditingTalkMode());
         }
@@ -363,6 +365,13 @@ void PutSettingsMenu(uint16_t* pixels, int row, const SettingsMenu& menu, bool r
     }
     if (menu.EditingTalkMode() && menu.remote_mode) {
         PutMenuText(pixels, row, kMenuCenter, kMenuY + 253, U"远距不可用，请检查配置", Color565(255, 141, 121));
+        return;
+    }
+    const auto* connection_hint = nationwide::TalkModeConnectionHint(
+        state.online_selected, state.relay_connected, state.talk_status);
+    if (!menu.Editing() && !menu.save_failed && connection_hint) {
+        PutMenuText(pixels, row, kMenuCenter, kMenuY + 253, connection_hint,
+                    state.online_selected ? kMenuMuted : Color565(255, 141, 121));
         return;
     }
     const auto& hint = menu.save_failed ? kSaveFailedHint :
@@ -568,7 +577,7 @@ esp_err_t WatcherDisplay::Draw(const DisplayState& state, const DisplayState* pr
             }
         } else if (state.settings.Open()) {
             for (int row = y; row < y + rows; ++row) {
-                PutSettingsMenu(pixels_ + (row - y) * kDisplaySize, row, state.settings, state.relay_connected);
+                PutSettingsMenu(pixels_ + (row - y) * kDisplaySize, row, state);
             }
         } else if (state.mode != DisplayMode::Sending && state.mode != DisplayMode::Receiving) {
             const auto* notice = FindHomeNoticeMask(nationwide::ConnectionNotice(state.talk_status, state.peer));
