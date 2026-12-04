@@ -618,7 +618,7 @@ void ClickSettingsMenu(SettingsMenu& menu, AudioLevels& saved_levels, RadioSetti
                                                       false, scan) != ESP_OK;
             }
         }
-        if (!menu.save_failed) menu.phase = SettingsPhase::Closed;
+        if (!menu.save_failed) menu.phase = SettingsPhase::Select;
         return;
     }
 
