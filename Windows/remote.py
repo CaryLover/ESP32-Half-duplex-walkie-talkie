@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from queue import Empty, SimpleQueue
 import secrets
 import socket
+from typing import Literal, NamedTuple
 
 from relay.core import (
     CONTROL, CONTROL_TTL, CURRENT_VERSION, DEVICE_ID, ENDPOINT_TTL, FIRST_VOICE_TTL,
@@ -22,6 +23,12 @@ TAIL_WAIT = TAIL_TTL + 0.02
 NOTICE_DURATION = 2.0
 CHANNEL = 1
 MEDIA_PREFIX = UDP.size + NUMBERS.size
+
+
+class RadioState(NamedTuple):
+    phase: Literal["offline", "connecting", "closing", "error", "ready", "alone",
+                   "requesting", "tx", "rx", "notice"]
+    detail: str = ""
 
 
 def valid_voice(packet: bytes) -> bool:
@@ -191,24 +198,32 @@ class Remote:
                 and self._now < self._outgoing_deadline)
 
     @property
-    def status(self) -> str:
+    def state(self) -> RadioState:
         if self._closed:
-            return "远距连接已关闭"
+            return RadioState("offline", "远距连接已关闭")
         if not self._subscribed:
-            return self._mqtt_status
+            return RadioState("connecting", self._mqtt_status)
         if self._token is None:
-            return "中继登记超时，正在重试" if self._now - self._hello_at >= WELCOME_TIMEOUT else "正在登记中继"
+            detail = "中继登记超时，正在重试" if self._now - self._hello_at >= WELCOME_TIMEOUT else "正在登记中继"
+            return RadioState("connecting", detail)
         if not self._ready:
-            return "UDP 回程超时，正在重试" if self._now - self._token_at >= UDP_TIMEOUT else "正在确认 UDP 回程"
+            detail = "UDP 回程超时，正在重试" if self._now - self._token_at >= UDP_TIMEOUT else "正在确认 UDP 回程"
+            return RadioState("connecting", detail)
         if self.transmitting:
-            return "正在发射"
+            return RadioState("tx", "正在发射")
         if self._incoming is not None and self._incoming.active(self._now):
-            return "正在接收"
+            return RadioState("rx", "正在接收")
         if self._press is not None:
-            return "正在申请远距话权"
+            return RadioState("requesting", "正在申请远距话权")
         if self._now < self._notice_deadline:
-            return self._notice
-        return "远距已就绪" if self._peer_ready else "远距已就绪，暂无在线对端"
+            return RadioState("notice", self._notice)
+        if self._peer_ready:
+            return RadioState("ready", "远距已就绪")
+        return RadioState("alone", "远距已就绪，暂无在线对端")
+
+    @property
+    def status(self) -> str:
+        return self.state.detail
 
     def _show_notice(self, message: str) -> None:
         self._notice = message
